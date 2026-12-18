@@ -1,0 +1,100 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum TransactionType {
+  EXCHANGE
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  wallet Wallet?
+}
+
+model Wallet {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  balances     Balance[]
+  transactions Transaction[]
+}
+
+model Currency {
+  code          String   @id @db.Char(3)
+  name          String
+  symbol        String
+  decimalPlaces Int      @default(2)
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  balances               Balance[]
+  sourceTransactions     Transaction[]  @relation("TransactionSourceCurrency")
+  destinationTransactions Transaction[] @relation("TransactionDestinationCurrency")
+  baseRates              ExchangeRate[] @relation("ExchangeRateBase")
+  quoteRates             ExchangeRate[] @relation("ExchangeRateQuote")
+}
+
+model Balance {
+  id           String   @id @default(cuid())
+  walletId     String
+  currencyCode String   @db.Char(3)
+  amount       Decimal  @default(0) @db.Decimal(20, 8)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  wallet   Wallet   @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  currency Currency @relation(fields: [currencyCode], references: [code], onDelete: Restrict)
+
+  @@unique([walletId, currencyCode])
+  @@index([currencyCode])
+}
+
+model Transaction {
+  id                    String          @id @default(cuid())
+  walletId              String
+  type                  TransactionType @default(EXCHANGE)
+  sourceCurrencyCode    String          @db.Char(3)
+  destinationCurrencyCode String        @db.Char(3)
+  sourceAmount          Decimal         @db.Decimal(20, 8)
+  destinationAmount     Decimal         @db.Decimal(20, 8)
+  exchangeRate          Decimal         @db.Decimal(24, 12)
+  idempotencyKey        String
+  createdAt             DateTime        @default(now())
+
+  wallet              Wallet   @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  sourceCurrency      Currency @relation("TransactionSourceCurrency", fields: [sourceCurrencyCode], references: [code], onDelete: Restrict)
+  destinationCurrency Currency @relation("TransactionDestinationCurrency", fields: [destinationCurrencyCode], references: [code], onDelete: Restrict)
+
+  @@unique([walletId, idempotencyKey])
+  @@index([walletId, createdAt])
+}
+
+model ExchangeRate {
+  id               String   @id @default(cuid())
+  baseCurrencyCode String   @db.Char(3)
+  quoteCurrencyCode String  @db.Char(3)
+  rate             Decimal  @db.Decimal(24, 12)
+  provider          String
+  fetchedAt         DateTime @default(now())
+  expiresAt         DateTime
+
+  baseCurrency  Currency @relation("ExchangeRateBase", fields: [baseCurrencyCode], references: [code], onDelete: Restrict)
+  quoteCurrency Currency @relation("ExchangeRateQuote", fields: [quoteCurrencyCode], references: [code], onDelete: Restrict)
+
+  @@unique([baseCurrencyCode, quoteCurrencyCode, provider])
+  @@index([expiresAt])
+}
