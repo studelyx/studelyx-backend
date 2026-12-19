@@ -1,0 +1,331 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ==========================================
+// ENUMS
+// ==========================================
+
+enum TransactionType {
+  EXCHANGE
+  DEPOSIT
+  WITHDRAWAL
+  BUY
+  SELL
+  SWAP
+  TRANSFER
+}
+
+enum TransactionStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum TransferRequestStatus {
+  PENDING
+  PAID
+  EXPIRED
+  CANCELLED
+}
+
+enum NotificationType {
+  EMAIL_VERIFICATION
+  DEPOSIT
+  WITHDRAWAL
+  EXCHANGE
+  TRANSFER_SENT
+  TRANSFER_RECEIVED
+  TRANSFER_REQUEST_CREATED
+  TRANSFER_REQUEST_PAID
+  SECURITY
+}
+
+// ==========================================
+// USER
+// ==========================================
+
+model User {
+  id           String  @id @default(cuid())
+  email        String  @unique
+  passwordHash String?
+
+  firstName String?
+  lastName  String?
+
+  nickname String? @unique
+  publicId String  @unique @default(cuid())
+
+  phoneNumber       String  @unique @db.VarChar(20)
+  countryCode       String  @db.VarChar(2)
+  isPhoneSearchable Boolean @default(true)
+
+  avatarUrl   String?
+  institution String?
+  address     String?
+
+  emailVerifiedAt DateTime?
+  isActive        Boolean   @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  wallet Wallet?
+
+  oauthAccounts           OAuthAccount[]
+  emailVerificationTokens EmailVerificationToken[]
+  notifications           Notification[]
+  transferRequests        TransferRequest[]
+
+  @@index([firstName, lastName])
+}
+
+// ==========================================
+// OAUTH ACCOUNTS
+// ==========================================
+
+model OAuthAccount {
+  id                String @id @default(cuid())
+  userId            String
+  provider          String
+  providerAccountId String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+// ==========================================
+// EMAIL VERIFICATION
+// ==========================================
+
+model EmailVerificationToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// ==========================================
+// WALLET
+// ==========================================
+
+model Wallet {
+  id     String @id @default(cuid())
+  userId String @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  balances Balance[]
+
+  transactions         Transaction[] @relation("TransactionOwnerWallet")
+  receivedTransactions Transaction[] @relation("TransactionRecipientWallet")
+
+  transferRequests TransferRequest[]
+}
+
+// ==========================================
+// CURRENCY
+// ==========================================
+
+model Currency {
+  code          String  @id @db.Char(3)
+  name          String
+  symbol        String
+  decimalPlaces Int     @default(2)
+  active        Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  balances Balance[]
+
+  sourceTransactions      Transaction[] @relation("TransactionSourceCurrency")
+  destinationTransactions Transaction[] @relation("TransactionDestinationCurrency")
+
+  baseRates  ExchangeRate[] @relation("ExchangeRateBase")
+  quoteRates ExchangeRate[] @relation("ExchangeRateQuote")
+
+  transferRequests TransferRequest[]
+}
+
+// ==========================================
+// BALANCE
+// ==========================================
+
+model Balance {
+  id           String  @id @default(cuid())
+  walletId     String
+  currencyCode String  @db.Char(3)
+  amount       Decimal @default(0) @db.Decimal(20, 8)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  wallet Wallet @relation(fields: [walletId], references: [id], onDelete: Restrict)
+
+  currency Currency @relation(fields: [currencyCode], references: [code], onDelete: Restrict)
+
+  @@unique([walletId, currencyCode])
+  @@index([currencyCode])
+}
+
+// ==========================================
+// TRANSACTION
+// ==========================================
+
+model Transaction {
+  id String @id @default(cuid())
+
+  walletId          String
+  recipientWalletId String?
+
+  type   TransactionType   @default(EXCHANGE)
+  status TransactionStatus @default(PENDING)
+
+  sourceCurrencyCode      String @db.Char(3)
+  destinationCurrencyCode String @db.Char(3)
+
+  sourceAmount      Decimal @db.Decimal(20, 8)
+  destinationAmount Decimal @db.Decimal(20, 8)
+
+  exchangeRate Decimal? @db.Decimal(24, 12)
+
+  rateDate       DateTime?
+  rateProvider   String?
+  usedCachedRate Boolean   @default(false)
+
+  idempotencyKey String @db.VarChar(255)
+
+  description String?
+
+  createdAt DateTime @default(now())
+
+  wallet Wallet @relation("TransactionOwnerWallet", fields: [walletId], references: [id], onDelete: Restrict)
+
+  recipientWallet Wallet? @relation("TransactionRecipientWallet", fields: [recipientWalletId], references: [id], onDelete: Restrict)
+
+  sourceCurrency Currency @relation("TransactionSourceCurrency", fields: [sourceCurrencyCode], references: [code], onDelete: Restrict)
+
+  destinationCurrency Currency @relation("TransactionDestinationCurrency", fields: [destinationCurrencyCode], references: [code], onDelete: Restrict)
+
+  transferRequest TransferRequest?
+
+  notifications Notification[]
+
+  @@unique([walletId, idempotencyKey])
+  @@index([walletId, createdAt])
+  @@index([recipientWalletId, createdAt])
+  @@index([type, status])
+}
+
+// ==========================================
+// EXCHANGE RATE
+// ==========================================
+
+model ExchangeRate {
+  id String @id @default(cuid())
+
+  baseCurrencyCode  String @db.Char(3)
+  quoteCurrencyCode String @db.Char(3)
+
+  rate     Decimal @db.Decimal(24, 12)
+  provider String
+
+  referenceDate DateTime
+
+  fetchedAt DateTime @default(now())
+  expiresAt DateTime
+
+  baseCurrency Currency @relation("ExchangeRateBase", fields: [baseCurrencyCode], references: [code], onDelete: Restrict)
+
+  quoteCurrency Currency @relation("ExchangeRateQuote", fields: [quoteCurrencyCode], references: [code], onDelete: Restrict)
+
+  @@unique([baseCurrencyCode, quoteCurrencyCode, provider])
+  @@index([expiresAt])
+  @@index([referenceDate])
+}
+
+// ==========================================
+// TRANSFER REQUEST
+// ==========================================
+
+model TransferRequest {
+  id String @id @default(cuid())
+
+  requesterId String
+  walletId    String
+
+  currencyCode String  @db.Char(3)
+  amount       Decimal @db.Decimal(20, 8)
+
+  requestTokenHash String @unique
+
+  status TransferRequestStatus @default(PENDING)
+
+  expiresAt DateTime
+  paidAt    DateTime?
+
+  transactionId String? @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  requester User @relation(fields: [requesterId], references: [id], onDelete: Restrict)
+
+  wallet Wallet @relation(fields: [walletId], references: [id], onDelete: Restrict)
+
+  currency Currency @relation(fields: [currencyCode], references: [code], onDelete: Restrict)
+
+  transaction Transaction? @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+
+  @@index([requesterId, status])
+  @@index([expiresAt])
+}
+
+// ==========================================
+// NOTIFICATION
+// ==========================================
+
+model Notification {
+  id     String           @id @default(cuid())
+  userId String
+  type   NotificationType
+
+  title   String
+  message String
+
+  readAt DateTime?
+
+  transactionId String?
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  transaction Transaction? @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+
+  @@index([userId, createdAt])
+  @@index([userId, readAt])
+}
