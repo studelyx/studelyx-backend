@@ -1,0 +1,612 @@
+openapi: 3.1.0
+
+info:
+  title: Studelyx Backend API
+  version: 0.1.0
+  description: |
+    API REST de Studelyx Wallet, una billetera digital
+    educativa multidivisa con saldos ficticios.
+
+    Esta versión documenta la implementación inicial
+    de Auth & Users del commit 04242bf.
+
+    Los endpoints de renovación de sesión, reenvío de
+    verificación, recuperación de contraseña, Google OAuth
+    y gestión integral del perfil todavía no están disponibles.
+
+    Los importes monetarios se representan mediante cadenas
+    decimales y las fechas mediante ISO 8601.
+
+servers:
+  - url: http://localhost:3000/api
+    description: Servidor local de desarrollo
+
+tags:
+  - name: Health
+    description: Estado del servicio
+  - name: Auth
+    description: Autenticación y gestión de sesiones
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Consultar el estado del backend
+      operationId: getHealth
+      description: |
+        Comprueba que la API responde.
+        No verifica la conexión con PostgreSQL.
+      security: []
+      responses:
+        '200':
+          description: Backend disponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Registrar un usuario
+      operationId: registerUser
+      description: |
+        Crea un usuario, una billetera y cuatro balances
+        dentro de una transacción.
+
+        El teléfono y el código de país son obligatorios.
+
+        El saldo inicial actual es USD 100.00.
+        Los balances PEN, ARS y COP comienzan en 0.00.
+
+        Intenta enviar un correo de verificación mediante
+        AWS SES. Un fallo de correo no revierte el registro.
+
+        No inicia una sesión automáticamente.
+
+        Los cuerpos JSON están limitados a 10 KB.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Usuario y billetera creados
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegisterResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: |
+            Conflicto de unicidad.
+            Códigos posibles: EMAIL_TAKEN, PHONE_TAKEN,
+            NICKNAME_TAKEN o USER_ALREADY_EXISTS.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '503':
+          description: REGISTRATION_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Iniciar sesión
+      operationId: loginUser
+      description: |
+        Requiere credenciales válidas, una cuenta activa
+        y un correo electrónico verificado.
+
+        Si la solicitud contiene un encabezado Origin,
+        debe coincidir con FRONTEND_URL.
+
+        Devuelve un access token JWT con vigencia de
+        900 segundos y establece una cookie HttpOnly
+        con un refresh token asociado a una sesión
+        de siete días.
+
+        La renovación mediante refresh token todavía
+        no está implementada.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Sesión creada correctamente
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Set-Cookie:
+              description: |
+                Cookie studelyx_refresh.
+                HttpOnly, SameSite=Lax, Path=/api/auth.
+                Secure en producción.
+                Expira junto con la sesión.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: INVALID_CREDENTIALS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: |
+            ACCOUNT_DISABLED, EMAIL_NOT_VERIFIED
+            u ORIGIN_NOT_ALLOWED.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '503':
+          $ref: '#/components/responses/AuthUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/verify-email:
+    post:
+      tags: [Auth]
+      summary: Verificar el correo electrónico
+      operationId: verifyEmail
+      description: |
+        Consume un token de verificación de un solo uso,
+        con una vigencia de 30 minutos.
+
+        El enlace enviado al usuario apunta a
+        /verify-email?token=... en el frontend.
+
+        La verificación no inicia una sesión automáticamente.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyEmailRequest'
+      responses:
+        '200':
+          description: Correo verificado correctamente
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerifyEmailResponse'
+        '400':
+          description: |
+            VALIDATION_ERROR, INVALID_JSON
+            o INVALID_VERIFICATION_TOKEN.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Cerrar la sesión actual
+      operationId: logoutUser
+      description: |
+        Revoca la sesión asociada al access token
+        y elimina la cookie studelyx_refresh.
+
+        Las solicitudes protegidas posteriores serán
+        rechazadas si utilizan la sesión revocada.
+
+        Actualmente requiere un access token válido.
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Sesión cerrada sin contenido
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Set-Cookie:
+              description: Eliminación de studelyx_refresh
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '503':
+          $ref: '#/components/responses/AuthUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Consultar el usuario autenticado
+      operationId: getCurrentUser
+      description: |
+        Devuelve los datos personales del usuario
+        asociado a la sesión autenticada.
+
+        No es un endpoint de consulta de perfiles públicos.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Información del usuario autenticado
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrentUserResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/AuthUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Access token firmado mediante HS256.
+        La sesión asociada debe permanecer activa
+        y no revocada en PostgreSQL.
+
+  headers:
+    NoStore:
+      description: Evita almacenar la respuesta en caché
+      schema:
+        type: string
+        const: no-store
+
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status, service]
+      properties:
+        status:
+          type: string
+          const: ok
+        service:
+          type: string
+          const: studelyx-backend
+
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+        - phoneNumber
+        - countryCode
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          description: Se recorta y normaliza a minúsculas.
+          example: estudiante@example.com
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 12
+          maxLength: 72
+          description: |
+            Máximo de 72 bytes UTF-8.
+            No se eliminan espacios automáticamente.
+        phoneNumber:
+          type: string
+          pattern: '^\+[1-9][0-9]{7,14}$'
+          description: Formato telefónico internacional.
+          example: '+51912345678'
+        countryCode:
+          type: string
+          pattern: '^[A-Za-z]{2}$'
+          description: |
+            Dos letras, normalizadas a mayúsculas.
+            La implementación actual valida el formato,
+            no la pertenencia a un catálogo de países.
+          example: PE
+        firstName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        lastName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        nickname:
+          type: string
+          minLength: 3
+          maxLength: 30
+          pattern: '^[A-Za-z0-9_]+$'
+          description: Se normaliza a minúsculas.
+
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          description: Se recorta y normaliza a minúsculas.
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 1
+          maxLength: 72
+          description: Máximo de 72 bytes UTF-8.
+
+    VerifyEmailRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token:
+          type: string
+          writeOnly: true
+          minLength: 64
+          maxLength: 64
+          pattern: '^[a-f0-9]{64}$'
+          description: Token recibido por correo electrónico.
+
+    UserSelf:
+      type: object
+      description: |
+        Información privada del propio usuario.
+        No debe utilizarse como esquema de perfil público.
+      required:
+        - id
+        - publicId
+        - email
+        - firstName
+        - lastName
+        - nickname
+        - phoneNumber
+        - countryCode
+        - emailVerifiedAt
+        - createdAt
+      properties:
+        id:
+          type: string
+        publicId:
+          type: string
+        email:
+          type: string
+          format: email
+        firstName:
+          type: [string, 'null']
+        lastName:
+          type: [string, 'null']
+        nickname:
+          type: [string, 'null']
+        phoneNumber:
+          type: string
+        countryCode:
+          type: string
+        emailVerifiedAt:
+          type: [string, 'null']
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+
+    CurrencyCode:
+      type: string
+      enum: [USD, PEN, ARS, COP]
+
+    InitialBalance:
+      type: object
+      required: [currencyCode, amount]
+      properties:
+        currencyCode:
+          $ref: '#/components/schemas/CurrencyCode'
+        amount:
+          type: string
+          pattern: '^[0-9]+\.[0-9]{2}$'
+          description: Saldo inicial expresado como texto decimal.
+          example: '100.00'
+
+    InitialWallet:
+      type: object
+      required: [id, balances]
+      properties:
+        id:
+          type: string
+        balances:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items:
+            $ref: '#/components/schemas/InitialBalance'
+
+    RegisterResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required:
+            - user
+            - wallet
+            - requiresEmailVerification
+            - emailVerificationSent
+            - message
+          properties:
+            user:
+              $ref: '#/components/schemas/UserSelf'
+            wallet:
+              $ref: '#/components/schemas/InitialWallet'
+            requiresEmailVerification:
+              type: boolean
+              const: true
+            emailVerificationSent:
+              type: boolean
+              description: |
+                En la implementación actual indica que
+                el servicio de verificación finalizó sin
+                lanzar un error.
+
+                No garantiza que el correo haya sido
+                enviado ni entregado al destinatario.
+            message:
+              type: string
+
+    LoginResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [user, accessToken, expiresIn, tokenType]
+          properties:
+            user:
+              $ref: '#/components/schemas/UserSelf'
+            accessToken:
+              type: string
+              description: JWT de acceso
+            expiresIn:
+              type: integer
+              const: 900
+              description: Vigencia expresada en segundos
+            tokenType:
+              type: string
+              const: Bearer
+
+    CurrentUserResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/UserSelf'
+
+    VerifyEmailResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [emailVerified, message]
+          properties:
+            emailVerified:
+              type: boolean
+              const: true
+            message:
+              type: string
+              example: Tu correo electrónico fue verificado correctamente.
+
+    ValidationDetail:
+      type: object
+      required: [field, message]
+      properties:
+        field:
+          type: string
+        message:
+          type: string
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              example: VALIDATION_ERROR
+            message:
+              type: string
+            details:
+              type: array
+              items:
+                $ref: '#/components/schemas/ValidationDetail'
+
+  responses:
+    BadRequest:
+      description: VALIDATION_ERROR o INVALID_JSON
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    Unauthorized:
+      description: UNAUTHORIZED
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    Forbidden:
+      description: ACCOUNT_DISABLED o EMAIL_NOT_VERIFIED
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    PayloadTooLarge:
+      description: PAYLOAD_TOO_LARGE
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    AuthUnavailable:
+      description: AUTH_UNAVAILABLE
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    InternalError:
+      description: INTERNAL_SERVER_ERROR
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
