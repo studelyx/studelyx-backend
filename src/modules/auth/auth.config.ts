@@ -1,12 +1,12 @@
-import { Buffer } from 'node:buffer';
 import { env } from '../../config/env.js';
+import { readJwtAccessSecret } from '../../config/service-env.js';
 import { AuthError } from './auth.errors.js';
 import { createAccessTokenService } from './auth.jwt.js';
 
 export function getAccessTokenService() {
-  const secret = process.env.JWT_ACCESS_SECRET;
+  const secret = readJwtAccessSecret();
 
-  if (!secret || Buffer.byteLength(secret, 'utf8') < 32) {
+  if (!secret) {
     throw new AuthError(
       503,
       'AUTH_UNAVAILABLE',

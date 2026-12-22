@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loginSchema, registerSchema } from '../../src/modules/auth/auth.schemas';
+import { loginSchema, registerSchema } from '../../src/modules/auth/auth.schemas.js';
 
 const validRegistration = {
   email: 'estudiante@example.com',

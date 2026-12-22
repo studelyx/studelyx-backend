@@ -1,10 +1,6 @@
 import { SESClient, SendEmailCommand } from '@aws-sdk/client-ses';
 import { z } from 'zod';
-
-const emailConfigSchema = z.object({
-  AWS_REGION: z.string().trim().min(1),
-  SES_FROM_EMAIL: z.string().trim().email(),
-});
+import { readEmailConfig } from '../config/service-env.js';
 
 type EmailMessage = {
   to: string;
@@ -21,21 +17,21 @@ const emailMessageSchema = z.object({
 let client: SESClient | undefined;
 
 export async function sendEmail(message: EmailMessage): Promise<void> {
-  const config = emailConfigSchema.safeParse(process.env);
+  const config = readEmailConfig();
 
-  if (!config.success) {
+  if (!config) {
     throw new Error('Falta configurar AWS_REGION o SES_FROM_EMAIL correctamente.');
   }
 
   const data = emailMessageSchema.parse(message);
 
   client ??= new SESClient({
-    region: config.data.AWS_REGION,
+    region: config.AWS_REGION,
     maxAttempts: 1,
   });
 
   const command = new SendEmailCommand({
-    Source: config.data.SES_FROM_EMAIL,
+    Source: config.SES_FROM_EMAIL,
 
     Destination: {
       ToAddresses: [data.to],

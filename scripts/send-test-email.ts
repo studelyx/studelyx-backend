@@ -1,14 +1,17 @@
+/// <reference types="node" />
+
+import { readEmailConfig } from '../src/config/service-env.js';
 import { sendEmail } from '../src/services/email.service.js';
 
 async function main() {
-  const recipient = process.env.SES_FROM_EMAIL;
+  const config = readEmailConfig();
 
-  if (!recipient) {
-    throw new Error('Falta configurar SES_FROM_EMAIL.');
+  if (!config) {
+    throw new Error('Falta configurar AWS_REGION o SES_FROM_EMAIL correctamente.');
   }
 
   await sendEmail({
-    to: recipient,
+    to: config.SES_FROM_EMAIL,
     subject: 'Prueba desde el backend de Studelyx',
     text: [
       'Este mensaje fue enviado desde nuestro código.',
