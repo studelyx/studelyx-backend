@@ -1,18 +1,26 @@
 import express, { type ErrorRequestHandler } from 'express';
+import { ZodError } from 'zod';
 import { env } from './config/env.js';
+import { AuthError } from './modules/auth/auth.errors.js';
+import { authRouter } from './modules/auth/auth.routes.js';
 
 export const app = express();
 
 app.disable('x-powered-by');
 
-// CORS: permite solicitudes únicamente desde el frontend autorizado.
+// CORS para el frontend autorizado.
 app.use((req, res, next) => {
   const origin = req.headers.origin;
 
+  res.vary('Origin');
+
   if (origin === env.FRONTEND_URL) {
     res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
+
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
   }
 
@@ -29,10 +37,8 @@ app.use((req, res, next) => {
   next();
 });
 
-// Procesamiento de solicitudes JSON.
 app.use(express.json({ limit: '10kb' }));
 
-// Health check.
 app.get('/api/health', (_req, res) => {
   res.status(200).json({
     status: 'ok',
@@ -40,7 +46,8 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-// Ruta no encontrada.
+app.use('/api/auth', authRouter);
+
 app.use((_req, res) => {
   res.status(404).json({
     error: {
@@ -50,8 +57,31 @@ app.use((_req, res) => {
   });
 });
 
-// Manejo centralizado de errores.
 const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
+  if (error instanceof ZodError) {
+    res.status(400).json({
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'Revisa los datos enviados.',
+        details: error.issues.map((issue) => ({
+          field: issue.path.join('.'),
+          message: issue.message,
+        })),
+      },
+    });
+    return;
+  }
+
+  if (error instanceof AuthError) {
+    res.status(error.status).json({
+      error: {
+        code: error.code,
+        message: error.message,
+      },
+    });
+    return;
+  }
+
   if (error instanceof SyntaxError && 'body' in error) {
     res.status(400).json({
       error: {
@@ -77,7 +107,9 @@ const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
     return;
   }
 
-  console.error('Error interno:', error);
+  console.error('Error interno del backend.', {
+    type: error instanceof Error ? error.name : 'UnknownError',
+  });
 
   res.status(500).json({
     error: {
