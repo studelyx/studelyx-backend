@@ -1,0 +1,169 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const mocks = vi.hoisted(() => ({
+  queryRaw: vi.fn(),
+}));
+
+vi.mock('../../src/config/database.js', () => ({
+  prisma: {
+    $queryRaw: mocks.queryRaw,
+  },
+}));
+
+import { consumeAuthRateLimit } from '../../src/modules/auth/auth.rate-limit.js';
+
+const testSecret = '0123456789abcdef'.repeat(4);
+
+describe('Servicio de rate limiting de autenticación', () => {
+  beforeEach(() => {
+    vi.stubEnv('AUTH_RATE_LIMIT_SECRET', testSecret);
+
+    mocks.queryRaw.mockResolvedValue([
+      {
+        attempts: 1,
+        retryAfterSeconds: 900,
+      },
+    ]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([
+    ['loginIp', ['192.0.2.1'], 100],
+    ['loginEmailIp', ['estudiante@example.com', '192.0.2.1'], 10],
+    ['loginEmail', ['estudiante@example.com'], 40],
+    ['registerIp', ['192.0.2.1'], 20],
+    ['verifyEmailIp', ['192.0.2.1'], 30],
+  ] as const)('aplica la política %s con su límite correspondiente', async (policy, ids, limit) => {
+    await expect(consumeAuthRateLimit(policy, ids)).resolves.toEqual({
+      allowed: true,
+    });
+
+    expect(mocks.queryRaw).toHaveBeenCalledTimes(1);
+
+    const parameters = mocks.queryRaw.mock.calls[0]?.slice(1);
+
+    expect(parameters).toEqual([expect.stringMatching(/^[0-9a-f]{64}$/), 900, limit]);
+  });
+
+  it('genera la misma clave para una política e identificadores iguales', async () => {
+    await consumeAuthRateLimit('loginEmailIp', ['estudiante@example.com', '192.0.2.1']);
+    await consumeAuthRateLimit('loginEmailIp', ['estudiante@example.com', '192.0.2.1']);
+
+    const firstKey = mocks.queryRaw.mock.calls[0]?.[1];
+    const secondKey = mocks.queryRaw.mock.calls[1]?.[1];
+
+    expect(firstKey).toBe(secondKey);
+  });
+
+  it('separa las claves según la política y los identificadores', async () => {
+    await consumeAuthRateLimit('loginIp', ['192.0.2.1']);
+    await consumeAuthRateLimit('registerIp', ['192.0.2.1']);
+    await consumeAuthRateLimit('loginIp', ['192.0.2.2']);
+
+    const firstKey = mocks.queryRaw.mock.calls[0]?.[1];
+    const secondKey = mocks.queryRaw.mock.calls[1]?.[1];
+    const thirdKey = mocks.queryRaw.mock.calls[2]?.[1];
+
+    expect(new Set([firstKey, secondKey, thirdKey]).size).toBe(3);
+  });
+
+  it('permite una solicitud que alcanza exactamente el límite', async () => {
+    mocks.queryRaw.mockResolvedValue([
+      {
+        attempts: 10,
+        retryAfterSeconds: 300,
+      },
+    ]);
+
+    await expect(
+      consumeAuthRateLimit('loginEmailIp', ['estudiante@example.com', '192.0.2.1']),
+    ).resolves.toEqual({
+      allowed: true,
+    });
+  });
+
+  it('rechaza solicitudes por encima del límite e informa el tiempo restante', async () => {
+    mocks.queryRaw.mockResolvedValue([
+      {
+        attempts: 11,
+        retryAfterSeconds: 240,
+      },
+    ]);
+
+    await expect(
+      consumeAuthRateLimit('loginEmailIp', ['estudiante@example.com', '192.0.2.1']),
+    ).resolves.toEqual({
+      allowed: false,
+      retryAfterSeconds: 240,
+    });
+  });
+
+  it.each([undefined, 'incorrecto'])(
+    'rechaza la operación si el secreto no está configurado correctamente',
+    async (secret) => {
+      vi.stubEnv('AUTH_RATE_LIMIT_SECRET', secret);
+
+      await expect(consumeAuthRateLimit('loginIp', ['192.0.2.1'])).rejects.toMatchObject({
+        status: 503,
+        code: 'SERVICE_UNAVAILABLE',
+      });
+
+      expect(mocks.queryRaw).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rechaza una cantidad incorrecta de identificadores', async () => {
+    await expect(
+      consumeAuthRateLimit('loginEmailIp', ['estudiante@example.com']),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: 'SERVICE_UNAVAILABLE',
+    });
+
+    expect(mocks.queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('rechaza identificadores vacíos sin consultar PostgreSQL', async () => {
+    await expect(consumeAuthRateLimit('loginIp', [''])).rejects.toMatchObject({
+      status: 503,
+      code: 'SERVICE_UNAVAILABLE',
+    });
+
+    expect(mocks.queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('rechaza la operación cuando PostgreSQL no está disponible', async () => {
+    mocks.queryRaw.mockRejectedValue(new Error('Database unavailable'));
+
+    await expect(consumeAuthRateLimit('loginIp', ['192.0.2.1'])).rejects.toMatchObject({
+      status: 503,
+      code: 'SERVICE_UNAVAILABLE',
+    });
+  });
+
+  it('rechaza una respuesta sin registros del contador', async () => {
+    mocks.queryRaw.mockResolvedValue([]);
+
+    await expect(consumeAuthRateLimit('loginIp', ['192.0.2.1'])).rejects.toMatchObject({
+      status: 503,
+      code: 'SERVICE_UNAVAILABLE',
+    });
+  });
+
+  it('rechaza valores inesperados devueltos por PostgreSQL', async () => {
+    mocks.queryRaw.mockResolvedValue([
+      {
+        attempts: 0,
+        retryAfterSeconds: 900,
+      },
+    ]);
+
+    await expect(consumeAuthRateLimit('loginIp', ['192.0.2.1'])).rejects.toMatchObject({
+      status: 503,
+      code: 'SERVICE_UNAVAILABLE',
+    });
+  });
+});

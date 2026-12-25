@@ -1,12 +1,14 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Express } from 'express';
 import request from 'supertest';
+import { ZodError } from 'zod';
 import { Prisma } from '../../src/generated/prisma/client.js';
 import { AuthError } from '../../src/modules/auth/auth.errors.js';
 
 const mocks = vi.hoisted(() => ({
   registerUser: vi.fn(),
   sendEmailVerification: vi.fn(),
+  consumeAuthRateLimit: vi.fn(),
 }));
 
 vi.mock('../../src/modules/auth/auth.register.js', () => ({
@@ -16,6 +18,10 @@ vi.mock('../../src/modules/auth/auth.register.js', () => ({
 vi.mock('../../src/modules/auth/auth.email-verification.js', () => ({
   sendEmailVerification: mocks.sendEmailVerification,
   verifyEmail: vi.fn(),
+}));
+
+vi.mock('../../src/modules/auth/auth.rate-limit.js', () => ({
+  consumeAuthRateLimit: mocks.consumeAuthRateLimit,
 }));
 
 describe('POST /api/auth/register', () => {
@@ -28,19 +34,8 @@ describe('POST /api/auth/register', () => {
     countryCode: 'CO',
   };
 
-  beforeAll(async () => {
-    vi.stubEnv('DATABASE_URL', 'postgresql://test:test@localhost:5432/studelyx_test');
-
-    vi.stubEnv('FRONTEND_URL', 'http://localhost:5173');
-    vi.stubEnv('NODE_ENV', 'test');
-
-    const application = await import('../../src/app.js');
-    app = application.app;
-  });
-
-  beforeEach(() => {
-    mocks.sendEmailVerification.mockResolvedValue(undefined);
-    mocks.registerUser.mockResolvedValue({
+  function buildRegisteredUser(initialUsdBalance = '250.50') {
+    return {
       id: 'user-1',
       publicId: 'public-1',
       email: validInput.email,
@@ -56,7 +51,7 @@ describe('POST /api/auth/register', () => {
         balances: [
           {
             currencyCode: 'USD',
-            amount: new Prisma.Decimal('100'),
+            amount: new Prisma.Decimal(initialUsdBalance),
           },
           {
             currencyCode: 'ARS',
@@ -72,7 +67,26 @@ describe('POST /api/auth/register', () => {
           },
         ],
       },
+    };
+  }
+
+  beforeAll(async () => {
+    vi.stubEnv('DATABASE_URL', 'postgresql://test:test@127.0.0.1:1/studelyx_test');
+
+    vi.stubEnv('FRONTEND_URL', 'http://localhost:5173');
+    vi.stubEnv('NODE_ENV', 'test');
+
+    const application = await import('../../src/app.js');
+    app = application.app;
+  });
+
+  beforeEach(() => {
+    mocks.consumeAuthRateLimit.mockResolvedValue({
+      allowed: true,
     });
+
+    mocks.sendEmailVerification.mockResolvedValue(undefined);
+    mocks.registerUser.mockResolvedValue(buildRegisteredUser());
   });
 
   afterAll(() => {
@@ -84,14 +98,17 @@ describe('POST /api/auth/register', () => {
 
     expect(response.status).toBe(201);
     expect(response.body.data.user.id).toBe('user-1');
+
+    expect(mocks.consumeAuthRateLimit).toHaveBeenCalledExactlyOnceWith('registerIp', [
+      expect.any(String),
+    ]);
+
     expect(mocks.sendEmailVerification).toHaveBeenCalledWith('user-1');
 
     expect(response.body.data.emailVerificationSent).toBe(true);
-
     expect(response.body.data.requiresEmailVerification).toBe(true);
-
     expect(response.body.data.wallet.balances).toEqual([
-      { currencyCode: 'USD', amount: '100.00' },
+      { currencyCode: 'USD', amount: '250.50' },
       { currencyCode: 'ARS', amount: '0.00' },
       { currencyCode: 'COP', amount: '0.00' },
       { currencyCode: 'PEN', amount: '0.00' },
@@ -100,8 +117,24 @@ describe('POST /api/auth/register', () => {
     expect(response.body.data.user).not.toHaveProperty('passwordHash');
 
     expect(response.body.data).not.toHaveProperty('accessToken');
+    expect(response.body.data).not.toHaveProperty('refreshToken');
 
     expect(response.headers['set-cookie']).toBeUndefined();
+    expect(response.headers['cache-control']).toBe('no-store');
+  });
+
+  it('responde 201 cuando la billetera tiene los cuatro balances en cero', async () => {
+    mocks.registerUser.mockResolvedValueOnce(buildRegisteredUser('0'));
+
+    const response = await request(app).post('/api/auth/register').send(validInput);
+
+    expect(response.status).toBe(201);
+    expect(response.body.data.wallet.balances).toEqual([
+      { currencyCode: 'USD', amount: '0.00' },
+      { currencyCode: 'ARS', amount: '0.00' },
+      { currencyCode: 'COP', amount: '0.00' },
+      { currencyCode: 'PEN', amount: '0.00' },
+    ]);
   });
 
   it('responde 400 antes de llamar al servicio si faltan datos', async () => {
@@ -112,7 +145,6 @@ describe('POST /api/auth/register', () => {
     expect(response.status).toBe(400);
 
     expect(response.body.error.code).toBe('VALIDATION_ERROR');
-
     expect(response.body.error.details).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -122,21 +154,112 @@ describe('POST /api/auth/register', () => {
     );
 
     expect(mocks.registerUser).not.toHaveBeenCalled();
+    expect(mocks.sendEmailVerification).not.toHaveBeenCalled();
   });
 
-  it('responde 409 cuando el correo ya está registrado', async () => {
-    mocks.registerUser.mockRejectedValue(
-      new AuthError(409, 'EMAIL_TAKEN', 'El correo electrónico ya está registrado.'),
+  it.each([
+    ['countryCode', 'ZZ'],
+    ['phoneNumber', '+57 300 123 4567'],
+  ])('responde 400 cuando el campo %s es inválido', async (field, value) => {
+    const response = await request(app)
+      .post('/api/auth/register')
+      .send({
+        ...validInput,
+        [field]: value,
+      });
+
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe('VALIDATION_ERROR');
+    expect(response.body.error.details).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          field,
+        }),
+      ]),
     );
+
+    expect(mocks.registerUser).not.toHaveBeenCalled();
+    expect(mocks.sendEmailVerification).not.toHaveBeenCalled();
+  });
+
+  it('rechaza intentos del usuario de establecer su saldo inicial', async () => {
+    const response = await request(app)
+      .post('/api/auth/register')
+      .send({
+        ...validInput,
+        balance: 999999,
+        initialUsdBalance: '999999.00',
+      });
+
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe('VALIDATION_ERROR');
+    expect(mocks.registerUser).not.toHaveBeenCalled();
+    expect(mocks.sendEmailVerification).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['EMAIL_TAKEN', 'El correo electrónico ya está registrado.'],
+    ['PHONE_TAKEN', 'El teléfono ya está registrado.'],
+    ['NICKNAME_TAKEN', 'El nickname ya está registrado.'],
+    ['USER_ALREADY_EXISTS', 'Ya existe una cuenta con alguno de los datos proporcionados.'],
+  ])('responde 409 cuando el servicio devuelve %s', async (code, message) => {
+    mocks.registerUser.mockRejectedValue(new AuthError(409, code, message));
 
     const response = await request(app).post('/api/auth/register').send(validInput);
 
     expect(response.status).toBe(409);
-
     expect(response.body.error).toEqual({
-      code: 'EMAIL_TAKEN',
-      message: 'El correo electrónico ya está registrado.',
+      code,
+      message,
     });
+
+    expect(mocks.sendEmailVerification).not.toHaveBeenCalled();
+  });
+
+  it('responde 429 cuando se supera el límite de registro por IP', async () => {
+    mocks.consumeAuthRateLimit.mockResolvedValueOnce({
+      allowed: false,
+      retryAfterSeconds: 300,
+    });
+
+    const response = await request(app).post('/api/auth/register').send(validInput);
+
+    expect(response.status).toBe(429);
+    expect(response.body.error).toEqual({
+      code: 'RATE_LIMIT_EXCEEDED',
+      message: 'Demasiadas solicitudes. Inténtalo nuevamente más tarde.',
+    });
+
+    expect(response.headers['retry-after']).toBe('300');
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.headers['set-cookie']).toBeUndefined();
+    expect(mocks.consumeAuthRateLimit).toHaveBeenCalledExactlyOnceWith('registerIp', [
+      expect.any(String),
+    ]);
+
+    expect(mocks.registerUser).not.toHaveBeenCalled();
+    expect(mocks.sendEmailVerification).not.toHaveBeenCalled();
+  });
+
+  it('responde 503 cuando el servicio de rate limiting no está disponible', async () => {
+    mocks.consumeAuthRateLimit.mockRejectedValueOnce(
+      new AuthError(
+        503,
+        'SERVICE_UNAVAILABLE',
+        'El servicio de autenticación no está disponible temporalmente.',
+      ),
+    );
+
+    const response = await request(app).post('/api/auth/register').send(validInput);
+
+    expect(response.status).toBe(503);
+    expect(response.body.error.code).toBe('SERVICE_UNAVAILABLE');
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.headers['retry-after']).toBeUndefined();
+    expect(response.headers['set-cookie']).toBeUndefined();
+
+    expect(mocks.registerUser).not.toHaveBeenCalled();
+    expect(mocks.sendEmailVerification).not.toHaveBeenCalled();
   });
 
   it('responde 503 cuando el registro no está disponible', async () => {
@@ -144,31 +267,54 @@ describe('POST /api/auth/register', () => {
       new AuthError(
         503,
         'REGISTRATION_UNAVAILABLE',
-        'El registro no está disponible temporalmente.',
+        'El registro no está disponible temporalmente. Inténtalo más tarde.',
       ),
     );
 
     const response = await request(app).post('/api/auth/register').send(validInput);
 
     expect(response.status).toBe(503);
-
     expect(response.body.error.code).toBe('REGISTRATION_UNAVAILABLE');
+    expect(mocks.sendEmailVerification).not.toHaveBeenCalled();
   });
 
   it('responde 500 sin publicar detalles del error interno', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-
     mocks.registerUser.mockRejectedValue(new Error('Detalle interno que no debe publicarse'));
 
     const response = await request(app).post('/api/auth/register').send(validInput);
 
     expect(response.status).toBe(500);
-
     expect(response.body.error.code).toBe('INTERNAL_SERVER_ERROR');
-
     expect(response.text).not.toContain('Detalle interno que no debe publicarse');
-
     expect(console.error).toHaveBeenCalledWith('Error interno del backend.', { type: 'Error' });
+  });
+
+  it('trata un ZodError inesperado del servicio como error interno y no como error del usuario', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    mocks.registerUser.mockRejectedValue(
+      new ZodError([
+        {
+          code: 'custom',
+          path: ['privateConfig'],
+          message: 'Detalle privado de validación interna',
+        },
+      ]),
+    );
+
+    const response = await request(app).post('/api/auth/register').send(validInput);
+
+    expect(response.status).toBe(500);
+    expect(response.body.error).toEqual({
+      code: 'INTERNAL_SERVER_ERROR',
+      message: 'Ocurrió un problema interno. Inténtalo nuevamente.',
+    });
+
+    expect(response.body.error).not.toHaveProperty('details');
+    expect(response.text).not.toContain('privateConfig');
+    expect(response.text).not.toContain('Detalle privado de validación interna');
+    expect(mocks.sendEmailVerification).not.toHaveBeenCalled();
   });
 
   it('conserva el registro si falla el envío del correo', async () => {
@@ -182,12 +328,9 @@ describe('POST /api/auth/register', () => {
 
     expect(response.status).toBe(201);
     expect(response.body.data.user.id).toBe('user-1');
-
     expect(response.body.data.requiresEmailVerification).toBe(true);
     expect(response.body.data.emailVerificationSent).toBe(false);
-
     expect(response.text).not.toContain('Detalle privado del proveedor de correo');
-
     expect(response.body.data).not.toHaveProperty('accessToken');
     expect(response.headers['set-cookie']).toBeUndefined();
   });

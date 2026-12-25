@@ -7,8 +7,9 @@ info:
     API REST de Studelyx Wallet, una billetera digital
     educativa multidivisa con saldos ficticios.
 
-    Esta versión documenta la implementación inicial
-    de Auth & Users del commit 04242bf.
+    La implementación inicial de Auth & Users corresponde
+    al commit 04242bf. Esta documentación incorpora
+    las mejoras posteriores de validación y rate limiting.
 
     Los endpoints de renovación de sesión, reenvío de
     verificación, recuperación de contraseña, Google OAuth
@@ -56,7 +57,10 @@ paths:
 
         El teléfono y el código de país son obligatorios.
 
-        El saldo inicial actual es USD 100.00.
+        El saldo inicial en USD se configura mediante
+        la variable de entorno INITIAL_USD_BALANCE.
+        No existe un importe predeterminado.
+
         Los balances PEN, ARS y COP comienzan en 0.00.
 
         Intenta enviar un correo de verificación mediante
@@ -65,6 +69,10 @@ paths:
         No inicia una sesión automáticamente.
 
         Los cuerpos JSON están limitados a 10 KB.
+
+        Aplica una política de limitación de solicitudes
+        por dirección IP. Si se supera el límite, la API
+        responde HTTP 429 antes de ejecutar el registro.
       security: []
       requestBody:
         required: true
@@ -95,8 +103,17 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
         '503':
-          description: REGISTRATION_UNAVAILABLE
+          description: |
+            REGISTRATION_UNAVAILABLE o SERVICE_UNAVAILABLE.
+
+            El registro o el mecanismo de limitación de
+            solicitudes no están disponibles temporalmente.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
           content:
             application/json:
               schema:
@@ -115,6 +132,14 @@ paths:
 
         Si la solicitud contiene un encabezado Origin,
         debe coincidir con FRONTEND_URL.
+
+        Aplica políticas de limitación de solicitudes por
+        dirección IP, combinación de correo electrónico e IP
+        y correo electrónico normalizado.
+
+        Si se supera cualquiera de los límites aplicables,
+        la API responde HTTP 429 antes de verificar
+        las credenciales.
 
         Devuelve un access token JWT con vigencia de
         900 segundos y establece una cookie HttpOnly
@@ -166,8 +191,22 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
         '503':
-          $ref: '#/components/responses/AuthUnavailable'
+          description: |
+            AUTH_UNAVAILABLE o SERVICE_UNAVAILABLE.
+
+            El servicio de autenticación o el mecanismo
+            de limitación de solicitudes no están
+            disponibles temporalmente.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -184,6 +223,10 @@ paths:
         /verify-email?token=... en el frontend.
 
         La verificación no inicia una sesión automáticamente.
+
+        Aplica una política de limitación de solicitudes
+        por dirección IP. Si se supera el límite, la API
+        responde HTTP 429 antes de verificar el token.
       security: []
       requestBody:
         required: true
@@ -211,6 +254,21 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '503':
+          description: |
+            SERVICE_UNAVAILABLE.
+
+            El mecanismo de limitación de solicitudes
+            no está disponible temporalmente.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -301,6 +359,16 @@ components:
         type: string
         const: no-store
 
+    RetryAfter:
+      description: |
+        Segundos de espera recomendados antes de
+        volver a intentar la solicitud.
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+      example: 240
+
   schemas:
     HealthResponse:
       type: object
@@ -347,8 +415,9 @@ components:
           pattern: '^[A-Za-z]{2}$'
           description: |
             Dos letras, normalizadas a mayúsculas.
-            La implementación actual valida el formato,
-            no la pertenencia a un catálogo de países.
+
+            Debe corresponder a un código de país
+            oficialmente asignado en ISO 3166-1 alfa-2.
           example: PE
         firstName:
           type: string
@@ -596,6 +665,26 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
+    RateLimitExceeded:
+      description: |
+        RATE_LIMIT_EXCEEDED.
+
+        Se ha superado el límite de solicitudes permitido.
+        La operación de autenticación no se ejecuta.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: RATE_LIMIT_EXCEEDED
+              message: Demasiadas solicitudes. Inténtalo nuevamente más tarde.
 
     AuthUnavailable:
       description: AUTH_UNAVAILABLE

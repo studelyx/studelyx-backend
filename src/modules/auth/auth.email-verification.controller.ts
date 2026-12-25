@@ -1,6 +1,7 @@
 import type { RequestHandler } from 'express';
 import { z } from 'zod';
 import { verifyEmail } from './auth.email-verification.js';
+import { parseRequestBody } from './auth.errors.js';
 
 const verifyEmailSchema = z
   .object({
@@ -14,7 +15,7 @@ export const verifyEmailController: RequestHandler = async (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
 
   try {
-    const { token } = verifyEmailSchema.parse(req.body);
+    const { token } = parseRequestBody(verifyEmailSchema, req.body);
 
     await verifyEmail(token);
 

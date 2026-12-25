@@ -2,8 +2,9 @@ import type { RequestHandler } from 'express';
 import { env } from '../../config/env.js';
 import { getAccessTokenService, REFRESH_COOKIE_NAME, refreshCookieOptions } from './auth.config.js';
 import { sendEmailVerification } from './auth.email-verification.js';
-import { AuthError } from './auth.errors.js';
+import { AuthError, parseRequestBody } from './auth.errors.js';
 import { getCurrentUser, loginUser } from './auth.login.js';
+import { enforceAuthRateLimit, getAuthClientIp } from './auth.middleware.js';
 import { registerUser } from './auth.register.js';
 import { loginSchema, registerSchema } from './auth.schemas.js';
 
@@ -11,7 +12,7 @@ export const registerController: RequestHandler = async (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
 
   try {
-    const input = registerSchema.parse(req.body);
+    const input = parseRequestBody(registerSchema, req.body);
     const result = await registerUser(input);
 
     const { wallet, ...user } = result;
@@ -65,12 +66,16 @@ export const loginController: RequestHandler = async (req, res, next) => {
       );
     }
 
-    const input = loginSchema.parse(req.body);
+    const input = parseRequestBody(loginSchema, req.body);
+    const clientIp = getAuthClientIp(req);
+
+    await enforceAuthRateLimit(res, 'loginEmailIp', [input.email, clientIp]);
+
+    await enforceAuthRateLimit(res, 'loginEmail', [input.email]);
 
     const result = await loginUser(input, getAccessTokenService());
 
     res.setHeader('Cache-Control', 'no-store');
-
     res.cookie(REFRESH_COOKIE_NAME, result.refreshToken, {
       ...refreshCookieOptions,
       expires: result.refreshExpiresAt,
@@ -105,7 +110,6 @@ export const meController: RequestHandler = async (_req, res, next) => {
     const user = await getCurrentUser(identity.userId);
 
     res.setHeader('Cache-Control', 'no-store');
-
     res.status(200).json({
       data: user,
     });

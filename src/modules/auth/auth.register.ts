@@ -1,4 +1,5 @@
 import { prisma } from '../../config/database.js';
+import { readInitialUsdBalance } from '../../config/service-env.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { AuthError } from './auth.errors.js';
 import { hashPassword } from './auth.password.js';
@@ -39,6 +40,18 @@ function translateRegistrationError(error: unknown): never {
 
 export async function registerUser(input: unknown) {
   const data = registerSchema.parse(input);
+
+  const initialUsdBalance = readInitialUsdBalance();
+
+  if (initialUsdBalance === undefined) {
+    console.error('Configuración ausente o inválida: INITIAL_USD_BALANCE.');
+
+    throw new AuthError(
+      503,
+      'REGISTRATION_UNAVAILABLE',
+      'El registro no está disponible temporalmente. Inténtalo más tarde.',
+    );
+  }
 
   const passwordHash = await hashPassword(data.password);
 
@@ -83,7 +96,7 @@ export async function registerUser(input: unknown) {
               balances: {
                 create: INITIAL_CURRENCIES.map((currencyCode) => ({
                   currencyCode,
-                  amount: currencyCode === 'USD' ? '100.00' : '0.00',
+                  amount: currencyCode === 'USD' ? initialUsdBalance : '0.00',
                 })),
               },
             },

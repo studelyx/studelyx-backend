@@ -189,6 +189,21 @@ model PasswordResetToken {
 }
 
 // ==========================================
+// AUTH RATE LIMIT
+// ==========================================
+
+model AuthRateLimit {
+  // Identificador HMAC-SHA256 hexadecimal.
+  // No almacena directamente correos electrónicos ni direcciones IP.
+  keyHash String @id @db.Char(64)
+
+  attempts  Int
+  expiresAt DateTime @db.Timestamptz(3)
+
+  @@index([expiresAt])
+}
+
+// ==========================================
 // WALLET
 // ==========================================
 

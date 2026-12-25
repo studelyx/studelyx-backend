@@ -1,7 +1,6 @@
 import express, { type ErrorRequestHandler } from 'express';
-import { ZodError } from 'zod';
 import { env } from './config/env.js';
-import { AuthError } from './modules/auth/auth.errors.js';
+import { AuthError, RequestValidationError } from './modules/auth/auth.errors.js';
 import { authRouter } from './modules/auth/auth.routes.js';
 
 export const app = express();
@@ -58,15 +57,12 @@ app.use((_req, res) => {
 });
 
 const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
-  if (error instanceof ZodError) {
-    res.status(400).json({
+  if (error instanceof RequestValidationError) {
+    res.status(error.status).json({
       error: {
-        code: 'VALIDATION_ERROR',
-        message: 'Revisa los datos enviados.',
-        details: error.issues.map((issue) => ({
-          field: issue.path.join('.'),
-          message: issue.message,
-        })),
+        code: error.code,
+        message: error.message,
+        details: error.details,
       },
     });
     return;

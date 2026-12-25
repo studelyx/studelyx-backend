@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Prisma } from '../../src/generated/prisma/client.js';
 
 const mocks = vi.hoisted(() => ({
@@ -29,6 +29,8 @@ const validInput = {
 
 describe('Servicio de registro', () => {
   beforeEach(() => {
+    vi.stubEnv('INITIAL_USD_BALANCE', '150.00');
+
     const transaction = {
       currency: {
         findMany: mocks.findCurrencies,
@@ -61,6 +63,10 @@ describe('Servicio de registro', () => {
     });
   });
 
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('crea usuario y billetera con cuatro balances dentro de la transacción', async () => {
     const result = await registerUser(validInput);
 
@@ -79,7 +85,7 @@ describe('Servicio de registro', () => {
             create: {
               balances: {
                 create: [
-                  { currencyCode: 'USD', amount: '100.00' },
+                  { currencyCode: 'USD', amount: '150.00' },
                   { currencyCode: 'ARS', amount: '0.00' },
                   { currencyCode: 'COP', amount: '0.00' },
                   { currencyCode: 'PEN', amount: '0.00' },
@@ -102,6 +108,74 @@ describe('Servicio de registro', () => {
 
     expect(result).not.toHaveProperty('passwordHash');
     expect(result.id).toBe('user-1');
+  });
+
+  it('utiliza un saldo USD personalizado sin modificar las otras monedas', async () => {
+    vi.stubEnv('INITIAL_USD_BALANCE', '250.5');
+
+    await registerUser(validInput);
+
+    const createArguments = mocks.createUser.mock.calls[0]?.[0];
+
+    expect(createArguments.data.wallet.create.balances.create).toEqual([
+      { currencyCode: 'USD', amount: '250.50' },
+      { currencyCode: 'ARS', amount: '0.00' },
+      { currencyCode: 'COP', amount: '0.00' },
+      { currencyCode: 'PEN', amount: '0.00' },
+    ]);
+  });
+
+  it('permite crear una billetera con los cuatro balances en cero', async () => {
+    vi.stubEnv('INITIAL_USD_BALANCE', '0');
+
+    await registerUser(validInput);
+
+    const createArguments = mocks.createUser.mock.calls[0]?.[0];
+
+    expect(createArguments.data.wallet.create.balances.create).toEqual([
+      { currencyCode: 'USD', amount: '0.00' },
+      { currencyCode: 'ARS', amount: '0.00' },
+      { currencyCode: 'COP', amount: '0.00' },
+      { currencyCode: 'PEN', amount: '0.00' },
+    ]);
+  });
+
+  it('rechaza el registro cuando no existe un saldo inicial configurado', async () => {
+    vi.stubEnv('INITIAL_USD_BALANCE', undefined);
+
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(registerUser(validInput)).rejects.toMatchObject({
+      status: 503,
+      code: 'REGISTRATION_UNAVAILABLE',
+    });
+
+    expect(mocks.hashPassword).not.toHaveBeenCalled();
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.createUser).not.toHaveBeenCalled();
+
+    expect(console.error).toHaveBeenCalledWith(
+      'Configuración ausente o inválida: INITIAL_USD_BALANCE.',
+    );
+  });
+
+  it('rechaza el registro si el saldo inicial está configurado incorrectamente', async () => {
+    vi.stubEnv('INITIAL_USD_BALANCE', '-100');
+
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(registerUser(validInput)).rejects.toMatchObject({
+      status: 503,
+      code: 'REGISTRATION_UNAVAILABLE',
+    });
+
+    expect(mocks.hashPassword).not.toHaveBeenCalled();
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    expect(mocks.createUser).not.toHaveBeenCalled();
+
+    expect(console.error).toHaveBeenCalledWith(
+      'Configuración ausente o inválida: INITIAL_USD_BALANCE.',
+    );
   });
 
   it('no intenta crear el usuario si falta una moneda activa', async () => {

@@ -83,6 +83,89 @@ describe('Validación de registro', () => {
   });
 });
 
+describe('Validación internacional del país', () => {
+  it.each(['MX', 'ES', 'JP', 'GB', 'AX'])(
+    'acepta el código ISO válido %s independientemente de las monedas disponibles',
+    (countryCode) => {
+      const result = registerSchema.parse({
+        ...validRegistration,
+        countryCode,
+      });
+
+      expect(result.countryCode).toBe(countryCode);
+    },
+  );
+
+  it.each(['ZZ', 'XX', 'UK', 'XK', 'AA', 'EU', 'ß'])(
+    'rechaza el código no incluido en el catálogo ISO oficial: %s',
+    (countryCode) => {
+      const result = registerSchema.safeParse({
+        ...validRegistration,
+        countryCode,
+      });
+
+      expect(result.success).toBe(false);
+
+      if (!result.success) {
+        expect(result.error.issues).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              path: ['countryCode'],
+            }),
+          ]),
+        );
+      }
+    },
+  );
+
+  it('permite que el país declarado sea diferente del origen del teléfono', () => {
+    const result = registerSchema.parse({
+      ...validRegistration,
+      countryCode: 'PE',
+      phoneNumber: '+573001234567',
+    });
+
+    expect(result.countryCode).toBe('PE');
+    expect(result.phoneNumber).toBe('+573001234567');
+  });
+});
+
+describe('Validación estructural del teléfono internacional', () => {
+  it.each(['+12345678', '+123456789012345'])(
+    'acepta un número dentro de los límites estructurales: %s',
+    (phoneNumber) => {
+      const result = registerSchema.parse({
+        ...validRegistration,
+        phoneNumber,
+      });
+
+      expect(result.phoneNumber).toBe(phoneNumber);
+    },
+  );
+
+  it.each(['+0123456789', '+1234567', '+1234567890123456', '+57 300 123 4567', '+57300ABC567'])(
+    'rechaza un teléfono con estructura incorrecta: %s',
+    (phoneNumber) => {
+      const result = registerSchema.safeParse({
+        ...validRegistration,
+        phoneNumber,
+      });
+
+      expect(result.success).toBe(false);
+
+      if (!result.success) {
+        expect(result.error.issues).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              path: ['phoneNumber'],
+            }),
+          ]),
+        );
+      }
+    },
+  );
+});
+
 describe('Validación de login', () => {
   it('acepta correo y contraseña sin exigir datos de registro', () => {
     const result = loginSchema.safeParse({
