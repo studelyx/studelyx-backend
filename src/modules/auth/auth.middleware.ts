@@ -55,21 +55,25 @@ export function rateLimitByIp(policy: IpRateLimitPolicy): RequestHandler {
   };
 }
 
+export async function authenticateAccessToken(authorization: string | undefined) {
+  const match = authorization?.match(/^Bearer ([^\s]+)$/i);
+  const token = match?.[1];
+
+  if (!token) {
+    throw new AuthError(401, 'UNAUTHORIZED', 'Debes iniciar sesión para continuar.');
+  }
+
+  const accessTokens = getAccessTokenService();
+  const identity = accessTokens.verify(token);
+
+  await requireAuthSession(identity.userId, identity.sessionId);
+
+  return identity;
+}
+
 export const requireAuth: RequestHandler = async (req, res, next) => {
   try {
-    const authorization = req.headers.authorization;
-
-    const match = authorization?.match(/^Bearer ([^\s]+)$/i);
-    const token = match?.[1];
-
-    if (!token) {
-      throw new AuthError(401, 'UNAUTHORIZED', 'Debes iniciar sesión para continuar.');
-    }
-
-    const accessTokens = getAccessTokenService();
-    const identity = accessTokens.verify(token);
-
-    await requireAuthSession(identity.userId, identity.sessionId);
+    const identity = await authenticateAccessToken(req.headers.authorization);
 
     res.locals.auth = identity;
     next();

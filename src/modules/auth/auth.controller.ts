@@ -1,12 +1,18 @@
 import type { RequestHandler } from 'express';
 import { env } from '../../config/env.js';
-import { getAccessTokenService, REFRESH_COOKIE_NAME, refreshCookieOptions } from './auth.config.js';
+import {
+  getAccessTokenService,
+  readRefreshCookie,
+  REFRESH_COOKIE_NAME,
+  refreshCookieOptions,
+} from './auth.config.js';
 import { sendEmailVerification } from './auth.email-verification.js';
 import { AuthError, parseRequestBody } from './auth.errors.js';
 import { getCurrentUser, loginUser } from './auth.login.js';
 import { enforceAuthRateLimit, getAuthClientIp } from './auth.middleware.js';
 import { registerUser } from './auth.register.js';
 import { loginSchema, registerSchema } from './auth.schemas.js';
+import { refreshAuthSession } from './auth.session.js';
 
 export const registerController: RequestHandler = async (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -90,6 +96,64 @@ export const loginController: RequestHandler = async (req, res, next) => {
       },
     });
   } catch (error) {
+    next(error);
+  }
+};
+
+export const refreshController: RequestHandler = async (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  try {
+    // La renovación depende de una cookie enviada automáticamente
+    // por el navegador, por lo que exigimos un origen autorizado.
+    if (req.headers.origin !== env.FRONTEND_URL) {
+      throw new AuthError(
+        403,
+        'ORIGIN_NOT_ALLOWED',
+        'El origen de la solicitud no está autorizado.',
+      );
+    }
+
+    const clientIp = getAuthClientIp(req);
+
+    await enforceAuthRateLimit(res, 'refreshIp', [clientIp]);
+
+    const refreshToken = readRefreshCookie(req.headers.cookie);
+
+    if (!refreshToken) {
+      throw new AuthError(
+        401,
+        'UNAUTHORIZED',
+        'La sesión no es válida o ha vencido. Inicia sesión nuevamente.',
+      );
+    }
+
+    const result = await refreshAuthSession(refreshToken, getAccessTokenService());
+
+    res.cookie(REFRESH_COOKIE_NAME, result.refreshToken, {
+      ...refreshCookieOptions,
+      expires: result.refreshExpiresAt,
+    });
+
+    res.status(200).json({
+      data: {
+        accessToken: result.accessToken,
+        expiresIn: result.expiresIn,
+        tokenType: result.tokenType,
+      },
+    });
+  } catch (error) {
+    // Solo eliminamos la cookie ante errores definitivos de
+    // autenticación. Los errores temporales permiten reintentar.
+    if (
+      error instanceof AuthError &&
+      (error.code === 'UNAUTHORIZED' ||
+        error.code === 'ACCOUNT_DISABLED' ||
+        error.code === 'EMAIL_NOT_VERIFIED')
+    ) {
+      res.clearCookie(REFRESH_COOKIE_NAME, refreshCookieOptions);
+    }
+
     next(error);
   }
 };

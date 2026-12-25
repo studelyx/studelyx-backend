@@ -36,6 +36,8 @@ describe('Servicio de rate limiting de autenticación', () => {
     ['loginEmail', ['estudiante@example.com'], 40],
     ['registerIp', ['192.0.2.1'], 20],
     ['verifyEmailIp', ['192.0.2.1'], 30],
+    ['refreshIp', ['192.0.2.1'], 100],
+    ['logoutIp', ['192.0.2.1'], 100],
   ] as const)('aplica la política %s con su límite correspondiente', async (policy, ids, limit) => {
     await expect(consumeAuthRateLimit(policy, ids)).resolves.toEqual({
       allowed: true,
@@ -70,6 +72,26 @@ describe('Servicio de rate limiting de autenticación', () => {
     expect(new Set([firstKey, secondKey, thirdKey]).size).toBe(3);
   });
 
+  it('mantiene contadores independientes para login y renovación desde la misma IP', async () => {
+    await consumeAuthRateLimit('loginIp', ['192.0.2.1']);
+    await consumeAuthRateLimit('refreshIp', ['192.0.2.1']);
+
+    const loginKey = mocks.queryRaw.mock.calls[0]?.[1];
+    const refreshKey = mocks.queryRaw.mock.calls[1]?.[1];
+
+    expect(loginKey).not.toBe(refreshKey);
+  });
+
+  it('mantiene contadores independientes para renovación y cierre de sesión', async () => {
+    await consumeAuthRateLimit('refreshIp', ['192.0.2.1']);
+    await consumeAuthRateLimit('logoutIp', ['192.0.2.1']);
+
+    const refreshKey = mocks.queryRaw.mock.calls[0]?.[1];
+    const logoutKey = mocks.queryRaw.mock.calls[1]?.[1];
+
+    expect(refreshKey).not.toBe(logoutKey);
+  });
+
   it('permite una solicitud que alcanza exactamente el límite', async () => {
     mocks.queryRaw.mockResolvedValue([
       {
@@ -96,6 +118,36 @@ describe('Servicio de rate limiting de autenticación', () => {
     await expect(
       consumeAuthRateLimit('loginEmailIp', ['estudiante@example.com', '192.0.2.1']),
     ).resolves.toEqual({
+      allowed: false,
+      retryAfterSeconds: 240,
+    });
+  });
+
+  it.each(['refreshIp', 'logoutIp'] as const)(
+    'permite exactamente 100 solicitudes de %s dentro de la ventana',
+    async (policy) => {
+      mocks.queryRaw.mockResolvedValue([
+        {
+          attempts: 100,
+          retryAfterSeconds: 300,
+        },
+      ]);
+
+      await expect(consumeAuthRateLimit(policy, ['192.0.2.1'])).resolves.toEqual({
+        allowed: true,
+      });
+    },
+  );
+
+  it.each(['refreshIp', 'logoutIp'] as const)('rechaza la solicitud 101 de %s', async (policy) => {
+    mocks.queryRaw.mockResolvedValue([
+      {
+        attempts: 101,
+        retryAfterSeconds: 240,
+      },
+    ]);
+
+    await expect(consumeAuthRateLimit(policy, ['192.0.2.1'])).resolves.toEqual({
       allowed: false,
       retryAfterSeconds: 240,
     });

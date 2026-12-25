@@ -7,16 +7,18 @@ info:
     API REST de Studelyx Wallet, una billetera digital
     educativa multidivisa con saldos ficticios.
 
-    La implementación inicial de Auth & Users corresponde
-    al commit 04242bf. Esta documentación incorpora
-    las mejoras posteriores de validación y rate limiting.
+    El módulo Auth & Users incluye registro, inicio de sesión,
+    verificación de correo, renovación, cierre de sesión
+    y consulta del usuario autenticado.
 
-    Los endpoints de renovación de sesión, reenvío de
-    verificación, recuperación de contraseña, Google OAuth
-    y gestión integral del perfil todavía no están disponibles.
+    El reenvío de verificación, recuperación de contraseña,
+    Google OAuth y gestión integral del perfil todavía
+    no están disponibles.
 
     Los importes monetarios se representan mediante cadenas
     decimales y las fechas mediante ISO 8601.
+
+    Los cuerpos JSON están limitados a 10 KB.
 
 servers:
   - url: http://localhost:3000/api
@@ -68,11 +70,8 @@ paths:
 
         No inicia una sesión automáticamente.
 
-        Los cuerpos JSON están limitados a 10 KB.
-
-        Aplica una política de limitación de solicitudes
-        por dirección IP. Si se supera el límite, la API
-        responde HTTP 429 antes de ejecutar el registro.
+        Aplica una política de rate limiting de 20 solicitudes
+        por IP dentro de una ventana de 900 segundos.
       security: []
       requestBody:
         required: true
@@ -109,8 +108,8 @@ paths:
           description: |
             REGISTRATION_UNAVAILABLE o SERVICE_UNAVAILABLE.
 
-            El registro o el mecanismo de limitación de
-            solicitudes no están disponibles temporalmente.
+            El registro o el mecanismo de rate limiting
+            no están disponibles temporalmente.
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -133,21 +132,22 @@ paths:
         Si la solicitud contiene un encabezado Origin,
         debe coincidir con FRONTEND_URL.
 
-        Aplica políticas de limitación de solicitudes por
-        dirección IP, combinación de correo electrónico e IP
-        y correo electrónico normalizado.
+        Aplica tres políticas independientes de rate limiting
+        dentro de ventanas de 900 segundos:
 
-        Si se supera cualquiera de los límites aplicables,
-        la API responde HTTP 429 antes de verificar
-        las credenciales.
+        - 100 solicitudes por IP.
+        - 10 solicitudes por combinación de correo e IP.
+        - 40 solicitudes por correo electrónico normalizado.
 
         Devuelve un access token JWT con vigencia de
         900 segundos y establece una cookie HttpOnly
         con un refresh token asociado a una sesión
         de siete días.
 
-        La renovación mediante refresh token todavía
-        no está implementada.
+        El refresh token no se incluye en el JSON.
+
+        Para solicitudes desde el frontend debe utilizarse
+        credentials: include o su equivalente en el cliente HTTP.
       security: []
       requestBody:
         required: true
@@ -162,13 +162,7 @@ paths:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
             Set-Cookie:
-              description: |
-                Cookie studelyx_refresh.
-                HttpOnly, SameSite=Lax, Path=/api/auth.
-                Secure en producción.
-                Expira junto con la sesión.
-              schema:
-                type: string
+              $ref: '#/components/headers/RefreshCookie'
           content:
             application/json:
               schema:
@@ -198,8 +192,7 @@ paths:
             AUTH_UNAVAILABLE o SERVICE_UNAVAILABLE.
 
             El servicio de autenticación o el mecanismo
-            de limitación de solicitudes no están
-            disponibles temporalmente.
+            de rate limiting no están disponibles temporalmente.
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -224,9 +217,8 @@ paths:
 
         La verificación no inicia una sesión automáticamente.
 
-        Aplica una política de limitación de solicitudes
-        por dirección IP. Si se supera el límite, la API
-        responde HTTP 429 antes de verificar el token.
+        Aplica una política de rate limiting de 30 solicitudes
+        por IP dentro de una ventana de 900 segundos.
       security: []
       requestBody:
         required: true
@@ -260,8 +252,8 @@ paths:
           description: |
             SERVICE_UNAVAILABLE.
 
-            El mecanismo de limitación de solicitudes
-            no está disponible temporalmente.
+            El mecanismo de rate limiting no está disponible
+            temporalmente.
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -272,43 +264,296 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Renovar la sesión actual
+      operationId: refreshSession
+      description: |
+        Renueva el access token mediante la cookie HttpOnly
+        studelyx_refresh.
+
+        No requiere un access token válido ni recibe
+        el refresh token en el cuerpo de la solicitud.
+
+        El encabezado Origin debe estar presente y coincidir
+        exactamente con FRONTEND_URL.
+
+        Aplica una política de rate limiting de 100 solicitudes
+        por IP dentro de una ventana de 900 segundos.
+
+        Consume el refresh token actual y genera otro asociado
+        a la misma sesión.
+
+        La renovación no amplía la vigencia máxima original
+        de siete días de la sesión.
+
+        La reutilización de un refresh token consumido
+        perteneciente a una sesión todavía activa provoca
+        la revocación de dicha sesión.
+
+        Devuelve un nuevo access token y establece una
+        nueva cookie HttpOnly.
+
+        El refresh token no se incluye en el JSON.
+
+        El frontend debe utilizar credentials: include
+        y evitar renovaciones concurrentes de la misma sesión.
+
+        No se debe repetir indiscriminadamente una renovación
+        cuando el resultado de la solicitud anterior es incierto.
+      security:
+        - refreshCookieAuth: []
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          description: |
+            Origen autorizado configurado mediante FRONTEND_URL.
+            El navegador genera este encabezado automáticamente
+            en las solicitudes correspondientes.
+          schema:
+            type: string
+          example: http://localhost:5173
+      responses:
+        '200':
+          description: Sesión renovada correctamente
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Set-Cookie:
+              $ref: '#/components/headers/RefreshCookie'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RefreshResponse'
+        '400':
+          description: INVALID_JSON
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: |
+            UNAUTHORIZED.
+
+            La cookie está ausente, es inválida o la sesión
+            no puede renovarse.
+
+            También se devuelve cuando se detecta reutilización
+            de un refresh token.
+
+            La cookie de sesión se elimina.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Set-Cookie:
+              $ref: '#/components/headers/ClearedRefreshCookie'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: |
+            ORIGIN_NOT_ALLOWED, ACCOUNT_DISABLED
+            o EMAIL_NOT_VERIFIED.
+
+            Ante un origen no autorizado no se modifica
+            la cookie ni se ejecuta la renovación.
+
+            Ante una cuenta inactiva o sin correo verificado,
+            se elimina la cookie.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Set-Cookie:
+              $ref: '#/components/headers/ClearedRefreshCookie'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '503':
+          description: |
+            AUTH_UNAVAILABLE o SERVICE_UNAVAILABLE.
+
+            La emisión de access tokens o el mecanismo
+            de rate limiting no están disponibles.
+
+            La cookie se conserva.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: |
+            INTERNAL_SERVER_ERROR.
+
+            La respuesta de error no solicita la eliminación
+            de la cookie.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /auth/logout:
     post:
       tags: [Auth]
       summary: Cerrar la sesión actual
       operationId: logoutUser
       description: |
-        Revoca la sesión asociada al access token
-        y elimina la cookie studelyx_refresh.
+        Revoca la sesión identificada por las credenciales
+        proporcionadas y elimina la cookie studelyx_refresh.
 
-        Las solicitudes protegidas posteriores serán
-        rechazadas si utilizan la sesión revocada.
+        Admite dos mecanismos de cierre:
 
-        Actualmente requiere un access token válido.
+        1. Mediante la cookie HttpOnly studelyx_refresh.
+        2. Mediante un access token Bearer válido cuando
+           no existe una cookie de sesión.
+
+        Cuando se proporciona una cookie con formato válido,
+        esta tiene prioridad sobre el encabezado Authorization.
+
+        El cierre mediante cookie no requiere un access token
+        ni depende de que este se encuentre vigente.
+
+        Las solicitudes mediante cookie requieren que Origin
+        coincida exactamente con FRONTEND_URL.
+
+        Las solicitudes exclusivamente mediante Bearer pueden
+        omitir Origin. Si lo incluyen, debe estar autorizado.
+
+        El cierre mediante cookie tiene una política independiente
+        de rate limiting de 100 solicitudes por IP dentro de una
+        ventana de 900 segundos.
+
+        Una cookie malformada o duplicada se rechaza.
+        No se recurre a un Bearer alternativo en esta situación.
+
+        El cierre mediante una cookie de formato válido es
+        idempotente: devuelve HTTP 204 aunque la sesión
+        asociada no exista o ya esté revocada.
+
+        El cierre afecta únicamente a la sesión identificada.
+        No revoca otras sesiones del mismo usuario.
+
+        Una vez revocada la sesión, sus access tokens y
+        refresh tokens no permiten nuevas operaciones protegidas
+        ni renovaciones.
+
+        El frontend debe utilizar preferentemente la cookie
+        mediante credentials: include.
+
+        No recibe identificadores de usuario, sesión ni tokens
+        mediante el cuerpo de la solicitud.
       security:
+        - refreshCookieAuth: []
         - bearerAuth: []
+      parameters:
+        - name: Origin
+          in: header
+          required: false
+          description: |
+            Obligatorio cuando se proporciona una cookie
+            de sesión, incluida una cookie inválida.
+
+            Opcional cuando se utiliza exclusivamente Bearer.
+
+            Si se proporciona, debe coincidir con FRONTEND_URL.
+          schema:
+            type: string
+          example: http://localhost:5173
       responses:
         '204':
-          description: Sesión cerrada sin contenido
+          description: Cierre de sesión completado sin contenido
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
             Set-Cookie:
-              description: Eliminación de studelyx_refresh
-              schema:
-                type: string
+              $ref: '#/components/headers/ClearedRefreshCookie'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: INVALID_JSON
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
-          $ref: '#/components/responses/Unauthorized'
+          description: |
+            UNAUTHORIZED.
+
+            La cookie tiene un formato inválido o, en ausencia
+            de cookie, el access token no es válido.
+
+            Una cookie inválida se elimina cuando el origen
+            está autorizado.
+
+            El rechazo no confirma la revocación de una sesión.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Set-Cookie:
+              $ref: '#/components/headers/ClearedRefreshCookie'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '403':
-          $ref: '#/components/responses/Forbidden'
+          description: |
+            ORIGIN_NOT_ALLOWED, ACCOUNT_DISABLED
+            o EMAIL_NOT_VERIFIED.
+
+            Los errores relacionados con el estado de la cuenta
+            corresponden al mecanismo de autenticación Bearer.
+
+            La cookie no se modifica.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
         '503':
-          $ref: '#/components/responses/AuthUnavailable'
+          description: |
+            AUTH_UNAVAILABLE o SERVICE_UNAVAILABLE.
+
+            No está disponible la validación mediante Bearer
+            o el mecanismo de rate limiting del cierre por cookie.
+
+            La cookie se conserva.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
-          $ref: '#/components/responses/InternalError'
+          description: |
+            INTERNAL_SERVER_ERROR.
+
+            No se confirma el cierre de sesión.
+            La cookie se conserva para permitir un nuevo intento.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /auth/me:
     get:
@@ -318,6 +563,11 @@ paths:
       description: |
         Devuelve los datos personales del usuario
         asociado a la sesión autenticada.
+
+        Requiere un access token válido y una sesión
+        activa, no vencida y no revocada.
+
+        La cuenta debe estar activa y tener el correo verificado.
 
         No es un endpoint de consulta de perfiles públicos.
       security:
@@ -349,8 +599,29 @@ components:
       bearerFormat: JWT
       description: |
         Access token firmado mediante HS256.
-        La sesión asociada debe permanecer activa
-        y no revocada en PostgreSQL.
+
+        Su vigencia es de 900 segundos.
+
+        La sesión asociada debe permanecer activa,
+        no vencida y no revocada en PostgreSQL.
+
+    refreshCookieAuth:
+      type: apiKey
+      in: cookie
+      name: studelyx_refresh
+      description: |
+        Refresh token asociado a una sesión persistente.
+
+        El backend establece la cookie con HttpOnly,
+        SameSite=Lax y Path=/api/auth.
+
+        Secure se habilita en producción.
+
+        El navegador administra la cookie automáticamente.
+        No debe leerse ni almacenarse manualmente desde JavaScript.
+
+        Las operaciones mediante esta cookie requieren
+        un origen autorizado.
 
   headers:
     NoStore:
@@ -363,11 +634,37 @@ components:
       description: |
         Segundos de espera recomendados antes de
         volver a intentar la solicitud.
+
+        El encabezado se expone mediante CORS
+        al origen autorizado.
       required: true
       schema:
         type: integer
         minimum: 1
       example: 240
+
+    RefreshCookie:
+      description: |
+        Establece la cookie studelyx_refresh con HttpOnly,
+        SameSite=Lax y Path=/api/auth.
+
+        Secure en producción.
+
+        Expira junto con la sesión.
+      schema:
+        type: string
+
+    ClearedRefreshCookie:
+      description: |
+        Elimina la cookie studelyx_refresh mediante un valor
+        vacío y una fecha de expiración anterior.
+
+        Conserva los atributos de ámbito de la cookie.
+
+        En respuestas de error solo se incluye cuando
+        corresponde eliminar la cookie.
+      schema:
+        type: string
 
   schemas:
     HealthResponse:
@@ -519,7 +816,9 @@ components:
         amount:
           type: string
           pattern: '^[0-9]+\.[0-9]{2}$'
-          description: Saldo inicial expresado como texto decimal.
+          description: |
+            Saldo inicial expresado como texto decimal.
+            El ejemplo no representa un importe predeterminado.
           example: '100.00'
 
     InitialWallet:
@@ -580,6 +879,26 @@ components:
             accessToken:
               type: string
               description: JWT de acceso
+            expiresIn:
+              type: integer
+              const: 900
+              description: Vigencia expresada en segundos
+            tokenType:
+              type: string
+              const: Bearer
+
+    RefreshResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [accessToken, expiresIn, tokenType]
+          properties:
+            accessToken:
+              type: string
+              description: Nuevo JWT de acceso
             expiresIn:
               type: integer
               const: 900
@@ -671,7 +990,11 @@ components:
         RATE_LIMIT_EXCEEDED.
 
         Se ha superado el límite de solicitudes permitido.
+
         La operación de autenticación no se ejecuta.
+
+        En las operaciones mediante cookie no se solicita
+        su eliminación ni sustitución.
       headers:
         Cache-Control:
           $ref: '#/components/headers/NoStore'

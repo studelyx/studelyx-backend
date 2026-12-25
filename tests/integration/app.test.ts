@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
+import jwt from 'jsonwebtoken';
 import type { Express } from 'express';
 import { AuthError } from '../../src/modules/auth/auth.errors.js';
 import type { AuthRateLimitPolicy } from '../../src/modules/auth/auth.rate-limit.js';
@@ -8,6 +9,10 @@ const mocks = vi.hoisted(() => ({
   consumeAuthRateLimit: vi.fn(),
   loginUser: vi.fn(),
   verifyEmail: vi.fn(),
+  refreshAuthSession: vi.fn(),
+  requireAuthSession: vi.fn(),
+  revokeAuthSession: vi.fn(),
+  revokeAuthSessionByRefreshToken: vi.fn(),
 }));
 
 vi.mock('../../src/modules/auth/auth.rate-limit.js', () => ({
@@ -24,8 +29,18 @@ vi.mock('../../src/modules/auth/auth.email-verification.js', () => ({
   verifyEmail: mocks.verifyEmail,
 }));
 
+vi.mock('../../src/modules/auth/auth.session.js', () => ({
+  createAuthSession: vi.fn(),
+  refreshAuthSession: mocks.refreshAuthSession,
+  requireAuthSession: mocks.requireAuthSession,
+  revokeAuthSession: mocks.revokeAuthSession,
+  revokeAuthSessionByRefreshToken: mocks.revokeAuthSessionByRefreshToken,
+}));
+
 describe('Studelyx Backend API', () => {
   let app: Express;
+
+  const frontendOrigin = 'http://localhost:5173';
 
   const validLoginInput = {
     email: 'estudiante@example.com',
@@ -33,14 +48,34 @@ describe('Studelyx Backend API', () => {
   };
 
   const validVerificationToken = 'a'.repeat(64);
+  const validRefreshToken = 'a'.repeat(64);
+  const rotatedRefreshToken = 'b'.repeat(64);
+  const refreshExpiresAt = new Date('2030-01-01T12:00:00Z');
+  const jwtSecret = 'a'.repeat(32);
+
+  function signAccessToken(expiresIn = 900, userId = 'user-1', sessionId = 'session-1') {
+    return jwt.sign(
+      {
+        sid: sessionId,
+      },
+      jwtSecret,
+      {
+        algorithm: 'HS256',
+        subject: userId,
+        issuer: 'studelyx-backend',
+        audience: 'studelyx-wallet',
+        expiresIn,
+      },
+    );
+  }
 
   beforeAll(async () => {
     vi.stubEnv('DATABASE_URL', 'postgresql://test:test@127.0.0.1:1/studelyx_test');
 
-    vi.stubEnv('FRONTEND_URL', 'http://localhost:5173');
+    vi.stubEnv('FRONTEND_URL', frontendOrigin);
     vi.stubEnv('NODE_ENV', 'test');
     vi.stubEnv('INITIAL_USD_BALANCE', '');
-    vi.stubEnv('JWT_ACCESS_SECRET', 'a'.repeat(32));
+    vi.stubEnv('JWT_ACCESS_SECRET', jwtSecret);
 
     const application = await import('../../src/app.js');
 
@@ -48,11 +83,25 @@ describe('Studelyx Backend API', () => {
   });
 
   beforeEach(() => {
+    vi.stubEnv('JWT_ACCESS_SECRET', jwtSecret);
+
     mocks.consumeAuthRateLimit.mockResolvedValue({
       allowed: true,
     });
 
     mocks.verifyEmail.mockResolvedValue(undefined);
+
+    mocks.refreshAuthSession.mockResolvedValue({
+      accessToken: 'nuevo-access-token',
+      expiresIn: 900,
+      tokenType: 'Bearer',
+      refreshToken: rotatedRefreshToken,
+      refreshExpiresAt,
+    });
+
+    mocks.requireAuthSession.mockResolvedValue(undefined);
+    mocks.revokeAuthSession.mockResolvedValue(undefined);
+    mocks.revokeAuthSessionByRefreshToken.mockResolvedValue(undefined);
   });
 
   afterAll(() => {
@@ -359,12 +408,523 @@ describe('Studelyx Backend API', () => {
     });
   });
 
-  describe('CORS', () => {
-    it('debe permitir el origen autorizado del frontend', async () => {
-      const response = await request(app).get('/api/health').set('Origin', 'http://localhost:5173');
+  describe('POST /api/auth/refresh', () => {
+    it('renueva la sesión y establece una nueva cookie sin exponer el refresh token en el JSON', async () => {
+      const response = await request(app)
+        .post('/api/auth/refresh')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', `other_cookie=example; studelyx_refresh=${validRefreshToken}`);
 
       expect(response.status).toBe(200);
-      expect(response.headers['access-control-allow-origin']).toBe('http://localhost:5173');
+
+      expect(response.body).toEqual({
+        data: {
+          accessToken: 'nuevo-access-token',
+          expiresIn: 900,
+          tokenType: 'Bearer',
+        },
+      });
+
+      expect(response.text).not.toContain(validRefreshToken);
+      expect(response.text).not.toContain(rotatedRefreshToken);
+      expect(response.headers['cache-control']).toBe('no-store');
+
+      const cookie = response.headers['set-cookie']?.[0];
+
+      expect(cookie).toContain(`studelyx_refresh=${rotatedRefreshToken}`);
+      expect(cookie).toContain('HttpOnly');
+      expect(cookie).toContain('SameSite=Lax');
+      expect(cookie).toContain('Path=/api/auth');
+      expect(cookie).toContain(`Expires=${refreshExpiresAt.toUTCString()}`);
+
+      expect(mocks.consumeAuthRateLimit).toHaveBeenCalledExactlyOnceWith('refreshIp', [
+        expect.any(String),
+      ]);
+
+      expect(mocks.refreshAuthSession).toHaveBeenCalledExactlyOnceWith(
+        validRefreshToken,
+        expect.any(Object),
+      );
+
+      expect(mocks.consumeAuthRateLimit.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.refreshAuthSession.mock.invocationCallOrder[0],
+      );
+    });
+
+    it.each([undefined, 'https://example.com', 'null'])(
+      'rechaza la renovación con un origen ausente o no autorizado',
+      async (origin) => {
+        const pendingRequest = request(app)
+          .post('/api/auth/refresh')
+          .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+        if (origin !== undefined) {
+          pendingRequest.set('Origin', origin);
+        }
+
+        const response = await pendingRequest;
+
+        expect(response.status).toBe(403);
+        expect(response.body.error.code).toBe('ORIGIN_NOT_ALLOWED');
+        expect(response.headers['cache-control']).toBe('no-store');
+        expect(response.headers['set-cookie']).toBeUndefined();
+
+        expect(mocks.consumeAuthRateLimit).not.toHaveBeenCalled();
+        expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      undefined,
+      'other_cookie=example',
+      'studelyx_refresh=',
+      'studelyx_refresh=token-invalido',
+      `studelyx_refresh=${validRefreshToken}; studelyx_refresh=${rotatedRefreshToken}`,
+      `studelyx_refresh; studelyx_refresh=${validRefreshToken}`,
+    ])('rechaza una cookie ausente, inválida o duplicada', async (cookie) => {
+      const pendingRequest = request(app).post('/api/auth/refresh').set('Origin', frontendOrigin);
+
+      if (cookie !== undefined) {
+        pendingRequest.set('Cookie', cookie);
+      }
+
+      const response = await pendingRequest;
+
+      expect(response.status).toBe(401);
+      expect(response.body.error.code).toBe('UNAUTHORIZED');
+      expect(response.headers['cache-control']).toBe('no-store');
+
+      const clearedCookie = response.headers['set-cookie']?.[0];
+
+      expect(clearedCookie).toContain('studelyx_refresh=;');
+      expect(clearedCookie).toContain('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+      expect(clearedCookie).toContain('Path=/api/auth');
+
+      expect(mocks.consumeAuthRateLimit).toHaveBeenCalledExactlyOnceWith('refreshIp', [
+        expect.any(String),
+      ]);
+
+      expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+    });
+
+    it('no acepta un refresh token enviado únicamente en el cuerpo JSON', async () => {
+      const response = await request(app)
+        .post('/api/auth/refresh')
+        .set('Origin', frontendOrigin)
+        .send({
+          refreshToken: validRefreshToken,
+        });
+
+      expect(response.status).toBe(401);
+      expect(response.body.error.code).toBe('UNAUTHORIZED');
+      expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+    });
+
+    it('rechaza la renovación cuando se supera el rate limit sin eliminar la cookie', async () => {
+      mocks.consumeAuthRateLimit.mockResolvedValueOnce({
+        allowed: false,
+        retryAfterSeconds: 180,
+      });
+
+      const response = await request(app)
+        .post('/api/auth/refresh')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+      expect(response.status).toBe(429);
+      expect(response.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+      expect(response.headers['retry-after']).toBe('180');
+      expect(response.headers['access-control-expose-headers']).toBe('Retry-After');
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+
+      expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+    });
+
+    it('rechaza la renovación si el rate limiter falla y conserva la cookie', async () => {
+      mocks.consumeAuthRateLimit.mockRejectedValueOnce(
+        new AuthError(
+          503,
+          'SERVICE_UNAVAILABLE',
+          'El servicio de autenticación no está disponible temporalmente.',
+        ),
+      );
+
+      const response = await request(app)
+        .post('/api/auth/refresh')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+      expect(response.status).toBe(503);
+      expect(response.body.error.code).toBe('SERVICE_UNAVAILABLE');
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(response.headers['retry-after']).toBeUndefined();
+
+      expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [401, 'UNAUTHORIZED'],
+      [403, 'ACCOUNT_DISABLED'],
+      [403, 'EMAIL_NOT_VERIFIED'],
+    ] as const)('elimina la cookie ante el error definitivo %s %s', async (status, code) => {
+      mocks.refreshAuthSession.mockRejectedValueOnce(
+        new AuthError(status, code, 'Error de autenticación controlado.'),
+      );
+
+      const response = await request(app)
+        .post('/api/auth/refresh')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+      expect(response.status).toBe(status);
+      expect(response.body.error.code).toBe(code);
+      expect(response.headers['cache-control']).toBe('no-store');
+
+      const clearedCookie = response.headers['set-cookie']?.[0];
+
+      expect(clearedCookie).toContain('studelyx_refresh=;');
+      expect(clearedCookie).toContain('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+      expect(clearedCookie).toContain('Path=/api/auth');
+
+      expect(mocks.refreshAuthSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('rechaza temporalmente la renovación si el secreto JWT no está configurado', async () => {
+      vi.stubEnv('JWT_ACCESS_SECRET', 'incorrecto');
+
+      const response = await request(app)
+        .post('/api/auth/refresh')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+      expect(response.status).toBe(503);
+      expect(response.body.error.code).toBe('AUTH_UNAVAILABLE');
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(response.text).not.toContain('JWT_ACCESS_SECRET');
+
+      expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+    });
+
+    it('maneja un fallo interno sin exponer detalles ni eliminar la cookie', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      mocks.refreshAuthSession.mockRejectedValueOnce(new Error('Detalle interno simulado'));
+
+      const response = await request(app)
+        .post('/api/auth/refresh')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+      expect(response.status).toBe(500);
+      expect(response.body.error.code).toBe('INTERNAL_SERVER_ERROR');
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(response.text).not.toContain('Detalle interno simulado');
+    });
+  });
+
+  describe('POST /api/auth/logout', () => {
+    it.each([
+      'sin access token',
+      'con access token vencido',
+      'con access token de otra sesión',
+    ] as const)('permite cerrar la sesión mediante cookie %s', async (scenario) => {
+      const pendingRequest = request(app)
+        .post('/api/auth/logout')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+      if (scenario === 'con access token vencido') {
+        pendingRequest.set('Authorization', `Bearer ${signAccessToken(-1)}`);
+      }
+
+      if (scenario === 'con access token de otra sesión') {
+        pendingRequest.set(
+          'Authorization',
+          `Bearer ${signAccessToken(900, 'user-2', 'session-2')}`,
+        );
+      }
+
+      const response = await pendingRequest;
+
+      expect(response.status).toBe(204);
+      expect(response.text).toBe('');
+      expect(response.headers['cache-control']).toBe('no-store');
+
+      const clearedCookie = response.headers['set-cookie']?.[0];
+
+      expect(clearedCookie).toContain('studelyx_refresh=;');
+      expect(clearedCookie).toContain('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+      expect(clearedCookie).toContain('Path=/api/auth');
+      expect(clearedCookie).toContain('HttpOnly');
+      expect(clearedCookie).toContain('SameSite=Lax');
+
+      expect(mocks.consumeAuthRateLimit).toHaveBeenCalledExactlyOnceWith('logoutIp', [
+        expect.any(String),
+      ]);
+
+      expect(mocks.revokeAuthSessionByRefreshToken).toHaveBeenCalledExactlyOnceWith(
+        validRefreshToken,
+      );
+
+      expect(mocks.consumeAuthRateLimit.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.revokeAuthSessionByRefreshToken.mock.invocationCallOrder[0],
+      );
+
+      expect(mocks.requireAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSession).not.toHaveBeenCalled();
+      expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+    });
+
+    it('permite cerrar la sesión mediante cookie sin depender del secreto JWT', async () => {
+      vi.stubEnv('JWT_ACCESS_SECRET', 'incorrecto');
+
+      const response = await request(app)
+        .post('/api/auth/logout')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+      expect(response.status).toBe(204);
+
+      expect(mocks.revokeAuthSessionByRefreshToken).toHaveBeenCalledExactlyOnceWith(
+        validRefreshToken,
+      );
+
+      expect(mocks.requireAuthSession).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, 'https://example.com', 'null'])(
+      'rechaza el cierre mediante cookie cuando el origen no está autorizado',
+      async (origin) => {
+        const pendingRequest = request(app)
+          .post('/api/auth/logout')
+          .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+        if (origin !== undefined) {
+          pendingRequest.set('Origin', origin);
+        }
+
+        const response = await pendingRequest;
+
+        expect(response.status).toBe(403);
+        expect(response.body.error.code).toBe('ORIGIN_NOT_ALLOWED');
+        expect(response.headers['cache-control']).toBe('no-store');
+        expect(response.headers['set-cookie']).toBeUndefined();
+
+        expect(mocks.consumeAuthRateLimit).not.toHaveBeenCalled();
+        expect(mocks.revokeAuthSessionByRefreshToken).not.toHaveBeenCalled();
+        expect(mocks.revokeAuthSession).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      'studelyx_refresh=',
+      'studelyx_refresh=token-invalido',
+      `studelyx_refresh=${validRefreshToken}; studelyx_refresh=${rotatedRefreshToken}`,
+      `studelyx_refresh; studelyx_refresh=${validRefreshToken}`,
+    ])('rechaza cookies inválidas sin recurrir al Bearer alternativo', async (cookie) => {
+      const response = await request(app)
+        .post('/api/auth/logout')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', cookie)
+        .set('Authorization', `Bearer ${signAccessToken()}`);
+
+      expect(response.status).toBe(401);
+      expect(response.body.error.code).toBe('UNAUTHORIZED');
+      expect(response.headers['cache-control']).toBe('no-store');
+
+      const clearedCookie = response.headers['set-cookie']?.[0];
+
+      expect(clearedCookie).toContain('studelyx_refresh=;');
+      expect(clearedCookie).toContain('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+
+      expect(mocks.consumeAuthRateLimit).not.toHaveBeenCalled();
+      expect(mocks.requireAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSessionByRefreshToken).not.toHaveBeenCalled();
+    });
+
+    it('permite repetir el cierre de una sesión mediante la misma cookie', async () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await request(app)
+          .post('/api/auth/logout')
+          .set('Origin', frontendOrigin)
+          .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+        expect(response.status).toBe(204);
+        expect(response.text).toBe('');
+        expect(response.headers['set-cookie']).toBeDefined();
+      }
+
+      expect(mocks.revokeAuthSessionByRefreshToken).toHaveBeenCalledTimes(2);
+      expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+    });
+
+    it('conserva el cierre mediante Bearer válido cuando no hay cookie de sesión', async () => {
+      const response = await request(app)
+        .post('/api/auth/logout')
+        .set('Cookie', 'other_cookie=example')
+        .set('Authorization', `Bearer ${signAccessToken()}`);
+
+      expect(response.status).toBe(204);
+      expect(response.text).toBe('');
+      expect(response.headers['cache-control']).toBe('no-store');
+
+      expect(mocks.requireAuthSession).toHaveBeenCalledExactlyOnceWith('user-1', 'session-1');
+
+      expect(mocks.revokeAuthSession).toHaveBeenCalledExactlyOnceWith('user-1', 'session-1');
+
+      expect(mocks.revokeAuthSessionByRefreshToken).not.toHaveBeenCalled();
+      expect(mocks.consumeAuthRateLimit).not.toHaveBeenCalled();
+    });
+
+    it('rechaza un access token vencido cuando no existe cookie de sesión', async () => {
+      const response = await request(app)
+        .post('/api/auth/logout')
+        .set('Authorization', `Bearer ${signAccessToken(-1)}`);
+
+      expect(response.status).toBe(401);
+      expect(response.body.error.code).toBe('UNAUTHORIZED');
+      expect(response.headers['set-cookie']).toBeUndefined();
+
+      expect(mocks.requireAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSessionByRefreshToken).not.toHaveBeenCalled();
+    });
+
+    it('no permite cerrar una sesión proporcionando credenciales únicamente en el cuerpo JSON', async () => {
+      const response = await request(app)
+        .post('/api/auth/logout')
+        .set('Origin', frontendOrigin)
+        .send({
+          refreshToken: validRefreshToken,
+          userId: 'user-1',
+          sessionId: 'session-1',
+        });
+
+      expect(response.status).toBe(401);
+      expect(response.body.error.code).toBe('UNAUTHORIZED');
+      expect(response.headers['set-cookie']).toBeUndefined();
+
+      expect(mocks.revokeAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSessionByRefreshToken).not.toHaveBeenCalled();
+    });
+
+    it('rechaza un origen no autorizado incluso cuando se presenta un Bearer válido', async () => {
+      const response = await request(app)
+        .post('/api/auth/logout')
+        .set('Origin', 'https://example.com')
+        .set('Authorization', `Bearer ${signAccessToken()}`);
+
+      expect(response.status).toBe(403);
+      expect(response.body.error.code).toBe('ORIGIN_NOT_ALLOWED');
+      expect(response.headers['set-cookie']).toBeUndefined();
+
+      expect(mocks.requireAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSession).not.toHaveBeenCalled();
+    });
+
+    it('rechaza el cierre Bearer cuando la sesión ya no es válida', async () => {
+      mocks.requireAuthSession.mockRejectedValueOnce(
+        new AuthError(401, 'UNAUTHORIZED', 'La sesión no es válida.'),
+      );
+
+      const response = await request(app)
+        .post('/api/auth/logout')
+        .set('Authorization', `Bearer ${signAccessToken()}`);
+
+      expect(response.status).toBe(401);
+      expect(response.body.error.code).toBe('UNAUTHORIZED');
+      expect(response.headers['set-cookie']).toBeUndefined();
+
+      expect(mocks.revokeAuthSession).not.toHaveBeenCalled();
+    });
+
+    it('rechaza el cierre cuando se supera su límite y conserva la cookie', async () => {
+      mocks.consumeAuthRateLimit.mockResolvedValueOnce({
+        allowed: false,
+        retryAfterSeconds: 180,
+      });
+
+      const response = await request(app)
+        .post('/api/auth/logout')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+      expect(response.status).toBe(429);
+      expect(response.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+      expect(response.headers['retry-after']).toBe('180');
+      expect(response.headers['access-control-expose-headers']).toBe('Retry-After');
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+
+      expect(mocks.revokeAuthSessionByRefreshToken).not.toHaveBeenCalled();
+    });
+
+    it('conserva la cookie cuando no está disponible el rate limiter', async () => {
+      mocks.consumeAuthRateLimit.mockRejectedValueOnce(
+        new AuthError(
+          503,
+          'SERVICE_UNAVAILABLE',
+          'El servicio de autenticación no está disponible temporalmente.',
+        ),
+      );
+
+      const response = await request(app)
+        .post('/api/auth/logout')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+      expect(response.status).toBe(503);
+      expect(response.body.error.code).toBe('SERVICE_UNAVAILABLE');
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+
+      expect(mocks.revokeAuthSessionByRefreshToken).not.toHaveBeenCalled();
+    });
+
+    it('no confirma el cierre ni elimina la cookie si falla la revocación', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      mocks.revokeAuthSessionByRefreshToken.mockRejectedValueOnce(
+        new Error('Detalle interno simulado de PostgreSQL'),
+      );
+
+      const response = await request(app)
+        .post('/api/auth/logout')
+        .set('Origin', frontendOrigin)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`);
+
+      expect(response.status).toBe(500);
+      expect(response.body.error.code).toBe('INTERNAL_SERVER_ERROR');
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(response.text).not.toContain('Detalle interno simulado de PostgreSQL');
+
+      expect(mocks.revokeAuthSession).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('CORS', () => {
+    it('debe permitir el origen autorizado del frontend', async () => {
+      const response = await request(app).get('/api/health').set('Origin', frontendOrigin);
+
+      expect(response.status).toBe(200);
+      expect(response.headers['access-control-allow-origin']).toBe(frontendOrigin);
+      expect(response.headers['access-control-allow-credentials']).toBe('true');
+      expect(response.headers['access-control-expose-headers']).toBe('Retry-After');
+    });
+
+    it('no expone encabezados CORS a un origen no autorizado', async () => {
+      const response = await request(app).get('/api/health').set('Origin', 'https://example.com');
+
+      expect(response.status).toBe(200);
+      expect(response.headers['access-control-allow-origin']).toBeUndefined();
+      expect(response.headers['access-control-allow-credentials']).toBeUndefined();
+      expect(response.headers['access-control-expose-headers']).toBeUndefined();
     });
   });
 });
