@@ -113,5 +113,11 @@ export const loginSchema = z
   })
   .strict();
 
+export const emailRequestSchema = z
+  .object({
+    email: emailSchema,
+  })
+  .strict();
+
 export type RegisterInput = z.infer<typeof registerSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;

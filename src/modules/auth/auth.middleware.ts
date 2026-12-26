@@ -5,7 +5,8 @@ import { AuthError } from './auth.errors.js';
 import { consumeAuthRateLimit, type AuthRateLimitPolicy } from './auth.rate-limit.js';
 import { requireAuthSession } from './auth.session.js';
 
-type IpRateLimitPolicy = 'loginIp' | 'registerIp' | 'verifyEmailIp';
+type IpRateLimitPolicy =
+  'loginIp' | 'registerIp' | 'verifyEmailIp' | 'resendVerificationIp' | 'forgotPasswordIp';
 
 export function getAuthClientIp(req: Request): string {
   const clientIp = resolveClientIp(req);
@@ -76,6 +77,7 @@ export const requireAuth: RequestHandler = async (req, res, next) => {
     const identity = await authenticateAccessToken(req.headers.authorization);
 
     res.locals.auth = identity;
+
     next();
   } catch (error) {
     next(error);

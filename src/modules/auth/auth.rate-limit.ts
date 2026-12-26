@@ -40,6 +40,26 @@ const AUTH_RATE_LIMIT_POLICIES = {
     windowSeconds: 900,
     identifierCount: 1,
   },
+  resendVerificationIp: {
+    limit: 20,
+    windowSeconds: 900,
+    identifierCount: 1,
+  },
+  resendVerificationEmail: {
+    limit: 3,
+    windowSeconds: 900,
+    identifierCount: 1,
+  },
+  forgotPasswordIp: {
+    limit: 20,
+    windowSeconds: 900,
+    identifierCount: 1,
+  },
+  forgotPasswordEmail: {
+    limit: 3,
+    windowSeconds: 900,
+    identifierCount: 1,
+  },
 } as const;
 
 export type AuthRateLimitPolicy = keyof typeof AUTH_RATE_LIMIT_POLICIES;

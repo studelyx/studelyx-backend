@@ -10,8 +10,9 @@ import { sendEmailVerification } from './auth.email-verification.js';
 import { AuthError, parseRequestBody } from './auth.errors.js';
 import { getCurrentUser, loginUser } from './auth.login.js';
 import { enforceAuthRateLimit, getAuthClientIp } from './auth.middleware.js';
+import { requestPasswordReset } from './auth.password-reset.js';
 import { registerUser } from './auth.register.js';
-import { loginSchema, registerSchema } from './auth.schemas.js';
+import { emailRequestSchema, loginSchema, registerSchema } from './auth.schemas.js';
 import { refreshAuthSession } from './auth.session.js';
 
 export const registerController: RequestHandler = async (req, res, next) => {
@@ -30,8 +31,7 @@ export const registerController: RequestHandler = async (req, res, next) => {
     let emailVerificationSent = false;
 
     try {
-      await sendEmailVerification(user.id);
-      emailVerificationSent = true;
+      emailVerificationSent = await sendEmailVerification(user.id);
     } catch {
       console.error('Cuenta creada; no se pudo completar el envío de verificación.');
     }
@@ -93,6 +93,27 @@ export const loginController: RequestHandler = async (req, res, next) => {
         accessToken: result.accessToken,
         expiresIn: result.expiresIn,
         tokenType: result.tokenType,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const forgotPasswordController: RequestHandler = async (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  try {
+    const { email } = parseRequestBody(emailRequestSchema, req.body);
+
+    await enforceAuthRateLimit(res, 'forgotPasswordEmail', [email]);
+
+    await requestPasswordReset(email);
+
+    res.status(202).json({
+      data: {
+        message:
+          'Si existe una cuenta elegible asociada a este correo, podrás recibir un enlace para restablecer tu contraseña.',
       },
     });
   } catch (error) {

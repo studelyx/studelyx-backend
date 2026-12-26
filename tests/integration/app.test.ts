@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   consumeAuthRateLimit: vi.fn(),
   loginUser: vi.fn(),
   verifyEmail: vi.fn(),
+  requestPasswordReset: vi.fn(),
   refreshAuthSession: vi.fn(),
   requireAuthSession: vi.fn(),
   revokeAuthSession: vi.fn(),
@@ -26,7 +27,12 @@ vi.mock('../../src/modules/auth/auth.login.js', () => ({
 
 vi.mock('../../src/modules/auth/auth.email-verification.js', () => ({
   sendEmailVerification: vi.fn(),
+  resendEmailVerification: vi.fn(),
   verifyEmail: mocks.verifyEmail,
+}));
+
+vi.mock('../../src/modules/auth/auth.password-reset.js', () => ({
+  requestPasswordReset: mocks.requestPasswordReset,
 }));
 
 vi.mock('../../src/modules/auth/auth.session.js', () => ({
@@ -90,6 +96,7 @@ describe('Studelyx Backend API', () => {
     });
 
     mocks.verifyEmail.mockResolvedValue(undefined);
+    mocks.requestPasswordReset.mockResolvedValue(undefined);
 
     mocks.refreshAuthSession.mockResolvedValue({
       accessToken: 'nuevo-access-token',
@@ -405,6 +412,174 @@ describe('Studelyx Backend API', () => {
       ]);
 
       expect(mocks.loginUser).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST /api/auth/forgot-password', () => {
+    const genericResponse = {
+      data: {
+        message:
+          'Si existe una cuenta elegible asociada a este correo, podrás recibir un enlace para restablecer tu contraseña.',
+      },
+    };
+
+    it.each([
+      [' ESTUDIANTE@EXAMPLE.COM ', 'estudiante@example.com'],
+      ['inexistente@example.com', 'inexistente@example.com'],
+    ])('responde 202 de forma genérica y normaliza el correo', async (input, normalizedEmail) => {
+      const response = await request(app)
+        .post('/api/auth/forgot-password')
+        .set('Origin', frontendOrigin)
+        .send({
+          email: input,
+        });
+
+      expect(response.status).toBe(202);
+      expect(response.body).toEqual(genericResponse);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(response.headers['retry-after']).toBeUndefined();
+
+      expect(mocks.consumeAuthRateLimit).toHaveBeenCalledTimes(2);
+
+      expect(mocks.consumeAuthRateLimit).toHaveBeenNthCalledWith(1, 'forgotPasswordIp', [
+        expect.any(String),
+      ]);
+
+      expect(mocks.consumeAuthRateLimit).toHaveBeenNthCalledWith(2, 'forgotPasswordEmail', [
+        normalizedEmail,
+      ]);
+
+      expect(mocks.requestPasswordReset).toHaveBeenCalledExactlyOnceWith(normalizedEmail);
+
+      expect(mocks.consumeAuthRateLimit.mock.invocationCallOrder[1]).toBeLessThan(
+        mocks.requestPasswordReset.mock.invocationCallOrder[0],
+      );
+
+      expect(mocks.loginUser).not.toHaveBeenCalled();
+      expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSessionByRefreshToken).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {},
+      {
+        email: 'correo-invalido',
+      },
+      {
+        email: validLoginInput.email,
+        userId: 'otro-usuario',
+      },
+    ])('rechaza datos inválidos antes de solicitar la recuperación', async (input) => {
+      const response = await request(app).post('/api/auth/forgot-password').send(input);
+
+      expect(response.status).toBe(400);
+      expect(response.body.error.code).toBe('VALIDATION_ERROR');
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+
+      expect(mocks.consumeAuthRateLimit).toHaveBeenCalledExactlyOnceWith('forgotPasswordIp', [
+        expect.any(String),
+      ]);
+
+      expect(mocks.requestPasswordReset).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['forgotPasswordIp', 1],
+      ['forgotPasswordEmail', 2],
+    ] as const)(
+      'rechaza la recuperación cuando se supera la política %s',
+      async (policy, calls) => {
+        mocks.consumeAuthRateLimit.mockImplementation(
+          async (currentPolicy: AuthRateLimitPolicy) => {
+            if (currentPolicy === policy) {
+              return {
+                allowed: false,
+                retryAfterSeconds: 240,
+              };
+            }
+
+            return {
+              allowed: true,
+            };
+          },
+        );
+
+        const response = await request(app)
+          .post('/api/auth/forgot-password')
+          .set('Origin', frontendOrigin)
+          .send({
+            email: validLoginInput.email,
+          });
+
+        expect(response.status).toBe(429);
+        expect(response.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+        expect(response.headers['retry-after']).toBe('240');
+        expect(response.headers['access-control-expose-headers']).toBe('Retry-After');
+        expect(response.headers['cache-control']).toBe('no-store');
+        expect(response.headers['set-cookie']).toBeUndefined();
+
+        expect(mocks.consumeAuthRateLimit).toHaveBeenCalledTimes(calls);
+        expect(mocks.requestPasswordReset).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['forgotPasswordIp', 1],
+      ['forgotPasswordEmail', 2],
+    ] as const)('responde 503 cuando no está disponible la política %s', async (policy, calls) => {
+      mocks.consumeAuthRateLimit.mockImplementation(async (currentPolicy: AuthRateLimitPolicy) => {
+        if (currentPolicy === policy) {
+          throw new AuthError(
+            503,
+            'SERVICE_UNAVAILABLE',
+            'El servicio de autenticación no está disponible temporalmente.',
+          );
+        }
+
+        return {
+          allowed: true,
+        };
+      });
+
+      const response = await request(app).post('/api/auth/forgot-password').send({
+        email: validLoginInput.email,
+      });
+
+      expect(response.status).toBe(503);
+      expect(response.body.error.code).toBe('SERVICE_UNAVAILABLE');
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(response.headers['retry-after']).toBeUndefined();
+
+      expect(mocks.consumeAuthRateLimit).toHaveBeenCalledTimes(calls);
+      expect(mocks.requestPasswordReset).not.toHaveBeenCalled();
+    });
+
+    it('maneja un fallo inesperado del servicio sin publicar detalles internos', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      mocks.requestPasswordReset.mockRejectedValueOnce(
+        new Error('Detalle interno simulado de PostgreSQL'),
+      );
+
+      const response = await request(app).post('/api/auth/forgot-password').send({
+        email: validLoginInput.email,
+      });
+
+      expect(response.status).toBe(500);
+      expect(response.body.error).toEqual({
+        code: 'INTERNAL_SERVER_ERROR',
+        message: 'Ocurrió un problema interno. Inténtalo nuevamente.',
+      });
+
+      expect(response.text).not.toContain('Detalle interno simulado de PostgreSQL');
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+
+      expect(mocks.requestPasswordReset).toHaveBeenCalledExactlyOnceWith(validLoginInput.email);
     });
   });
 
@@ -772,6 +947,7 @@ describe('Studelyx Backend API', () => {
       expect(response.status).toBe(204);
       expect(response.text).toBe('');
       expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeDefined();
 
       expect(mocks.requireAuthSession).toHaveBeenCalledExactlyOnceWith('user-1', 'session-1');
 
@@ -882,6 +1058,7 @@ describe('Studelyx Backend API', () => {
       expect(response.body.error.code).toBe('SERVICE_UNAVAILABLE');
       expect(response.headers['cache-control']).toBe('no-store');
       expect(response.headers['set-cookie']).toBeUndefined();
+      expect(response.headers['retry-after']).toBeUndefined();
 
       expect(mocks.revokeAuthSessionByRefreshToken).not.toHaveBeenCalled();
     });

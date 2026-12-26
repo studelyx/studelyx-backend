@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { loginSchema, registerSchema } from '../../src/modules/auth/auth.schemas.js';
+import {
+  emailRequestSchema,
+  loginSchema,
+  registerSchema,
+} from '../../src/modules/auth/auth.schemas.js';
 
 const validRegistration = {
   email: 'estudiante@example.com',
@@ -193,5 +197,33 @@ describe('Validación de login', () => {
     });
 
     expect(result.success).toBe(false);
+  });
+});
+
+describe('Validación de solicitudes de correo electrónico', () => {
+  it('acepta y normaliza el correo electrónico', () => {
+    const result = emailRequestSchema.parse({
+      email: ' ESTUDIANTE@EXAMPLE.COM ',
+    });
+
+    expect(result).toEqual({
+      email: 'estudiante@example.com',
+    });
+  });
+
+  it.each([
+    ['correo ausente', {}],
+    ['correo vacío', { email: '' }],
+    ['correo inválido', { email: 'sin-correo' }],
+    ['correo demasiado largo', { email: `${'a'.repeat(250)}@example.com` }],
+    [
+      'campos adicionales',
+      {
+        email: validRegistration.email,
+        userId: 'otro-usuario',
+      },
+    ],
+  ])('rechaza %s', (_description, input) => {
+    expect(emailRequestSchema.safeParse(input).success).toBe(false);
   });
 });

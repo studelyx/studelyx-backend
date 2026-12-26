@@ -38,6 +38,10 @@ describe('Servicio de rate limiting de autenticación', () => {
     ['verifyEmailIp', ['192.0.2.1'], 30],
     ['refreshIp', ['192.0.2.1'], 100],
     ['logoutIp', ['192.0.2.1'], 100],
+    ['resendVerificationIp', ['192.0.2.1'], 20],
+    ['resendVerificationEmail', ['estudiante@example.com'], 3],
+    ['forgotPasswordIp', ['192.0.2.1'], 20],
+    ['forgotPasswordEmail', ['estudiante@example.com'], 3],
   ] as const)('aplica la política %s con su límite correspondiente', async (policy, ids, limit) => {
     await expect(consumeAuthRateLimit(policy, ids)).resolves.toEqual({
       allowed: true,
@@ -90,6 +94,32 @@ describe('Servicio de rate limiting de autenticación', () => {
     const logoutKey = mocks.queryRaw.mock.calls[1]?.[1];
 
     expect(refreshKey).not.toBe(logoutKey);
+  });
+
+  it('mantiene independientes las políticas de reenvío y las políticas existentes', async () => {
+    await consumeAuthRateLimit('verifyEmailIp', ['192.0.2.1']);
+    await consumeAuthRateLimit('resendVerificationIp', ['192.0.2.1']);
+
+    await consumeAuthRateLimit('loginEmail', ['estudiante@example.com']);
+    await consumeAuthRateLimit('resendVerificationEmail', ['estudiante@example.com']);
+
+    const keys = mocks.queryRaw.mock.calls.map((call) => call[1]);
+
+    expect(new Set(keys).size).toBe(4);
+  });
+
+  it('mantiene independientes las políticas de recuperación y las políticas existentes', async () => {
+    await consumeAuthRateLimit('loginIp', ['192.0.2.1']);
+    await consumeAuthRateLimit('resendVerificationIp', ['192.0.2.1']);
+    await consumeAuthRateLimit('forgotPasswordIp', ['192.0.2.1']);
+
+    await consumeAuthRateLimit('loginEmail', ['estudiante@example.com']);
+    await consumeAuthRateLimit('resendVerificationEmail', ['estudiante@example.com']);
+    await consumeAuthRateLimit('forgotPasswordEmail', ['estudiante@example.com']);
+
+    const keys = mocks.queryRaw.mock.calls.map((call) => call[1]);
+
+    expect(new Set(keys).size).toBe(6);
   });
 
   it('permite una solicitud que alcanza exactamente el límite', async () => {
@@ -152,6 +182,46 @@ describe('Servicio de rate limiting de autenticación', () => {
       retryAfterSeconds: 240,
     });
   });
+
+  it.each([
+    ['resendVerificationIp', ['192.0.2.1'], 20],
+    ['resendVerificationEmail', ['estudiante@example.com'], 3],
+    ['forgotPasswordIp', ['192.0.2.1'], 20],
+    ['forgotPasswordEmail', ['estudiante@example.com'], 3],
+  ] as const)('permite exactamente el límite de %s', async (policy, identifiers, limit) => {
+    mocks.queryRaw.mockResolvedValue([
+      {
+        attempts: limit,
+        retryAfterSeconds: 300,
+      },
+    ]);
+
+    await expect(consumeAuthRateLimit(policy, identifiers)).resolves.toEqual({
+      allowed: true,
+    });
+  });
+
+  it.each([
+    ['resendVerificationIp', ['192.0.2.1'], 21],
+    ['resendVerificationEmail', ['estudiante@example.com'], 4],
+    ['forgotPasswordIp', ['192.0.2.1'], 21],
+    ['forgotPasswordEmail', ['estudiante@example.com'], 4],
+  ] as const)(
+    'rechaza solicitudes que superan la política %s',
+    async (policy, identifiers, attempts) => {
+      mocks.queryRaw.mockResolvedValue([
+        {
+          attempts,
+          retryAfterSeconds: 240,
+        },
+      ]);
+
+      await expect(consumeAuthRateLimit(policy, identifiers)).resolves.toEqual({
+        allowed: false,
+        retryAfterSeconds: 240,
+      });
+    },
+  );
 
   it.each([undefined, 'incorrecto'])(
     'rechaza la operación si el secreto no está configurado correctamente',
