@@ -7,24 +7,43 @@ import { registerSchema } from './auth.schemas.js';
 
 const INITIAL_CURRENCIES = ['USD', 'ARS', 'COP', 'PEN'];
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function translateRegistrationError(error: unknown): never {
   if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
     const target = error.meta?.target;
-    const fields = Array.isArray(target)
-      ? target.join(' ')
-      : typeof target === 'string'
-        ? target
-        : '';
+    const modelName = error.meta?.modelName;
 
-    if (fields.includes('email')) {
+    // Prisma con adapter-pg puede informar el índice sin proporcionar meta.target.
+    const adapterError = error.meta?.driverAdapterError;
+    const cause = isRecord(adapterError) ? adapterError.cause : undefined;
+    const table = isRecord(cause) ? cause.table : undefined;
+    const constraint = isRecord(cause) ? cause.constraint : undefined;
+    const index = isRecord(constraint) ? constraint.index : undefined;
+
+    const field = Array.isArray(target) && target.length === 1 ? target[0] : target;
+
+    function matches(fieldName: string, indexName: string): boolean {
+      return (
+        (modelName === undefined || modelName === 'User') &&
+        (table === undefined || table === 'User') &&
+        (target !== undefined || index !== undefined) &&
+        (target === undefined || field === fieldName || field === indexName) &&
+        (index === undefined || index === indexName)
+      );
+    }
+
+    if (matches('email', 'User_email_key')) {
       throw new AuthError(409, 'EMAIL_TAKEN', 'El correo electrónico ya está registrado.');
     }
 
-    if (fields.includes('phoneNumber')) {
+    if (matches('phoneNumber', 'User_phoneNumber_key')) {
       throw new AuthError(409, 'PHONE_TAKEN', 'El teléfono ya está registrado.');
     }
 
-    if (fields.includes('nickname')) {
+    if (matches('nickname', 'User_nickname_key')) {
       throw new AuthError(409, 'NICKNAME_TAKEN', 'El nickname ya está registrado.');
     }
 

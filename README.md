@@ -1,211 +1,181 @@
 # Studelyx Backend
 
-API REST de Studelyx Wallet, una billetera digital educativa multidivisa
-que opera con saldos y transacciones simulados.
+API REST de Studelyx Wallet, una billetera educativa multidivisa. Los saldos y las operaciones
+son simulados. El backend gestiona la autenticación, los datos del usuario y la creación de su
+billetera. El frontend accede a estos recursos a través de la API.
 
-## Tecnologías
+## Stack y versiones
 
-- Node.js y TypeScript
-- Express
-- Prisma ORM
-- PostgreSQL y Supabase
-- Zod
-- JWT y bcrypt
-- AWS SES
-- Vitest y Supertest
+El equipo validó Node.js 24.19.0, npm 11.17.0, Prisma 7.10.1 y AWS SDK para SES 3.1197.0.
+El archivo `package-lock.json` fija las versiones de las dependencias.
 
-## Arquitectura
+- **API** — TypeScript 7.1.2, Express 5.3.0 y Zod 4.6.7.
+- **Persistencia** — PostgreSQL, Prisma Client y adaptador PostgreSQL 7.10.1, pg 8.23.1.
+- **Autenticación y correo** — bcrypt 6.0.0, jsonwebtoken 9.0.3 y `@aws-sdk/client-ses` 3.1197.0.
+- **Desarrollo y calidad** — tsx 4.23.16, Vitest 5.1.2, Supertest 7.3.2, Prettier 3.10.3 y
+  Redocly CLI 2.99.0.
 
-```text
-Frontend → API REST (Express) → Prisma ORM → PostgreSQL
-```
+## Requisitos previos
 
-El backend centraliza las validaciones, la autenticación,
-la autorización y las reglas de negocio.
+- Git y las versiones indicadas de Node.js y npm.
+- PostgreSQL local con una base aislada para levantar la API y reproducir las pruebas funcionales.
+- Para enviar correos reales, acceso autorizado a AWS SES y un remitente verificado en la región elegida.
 
-El frontend consume exclusivamente la API REST y no debe acceder
-directamente a PostgreSQL ni almacenar credenciales de base de datos.
+## Clonación e instalación
 
-## Configuración local
-
-Instalar las dependencias desde la raíz del repositorio:
+Ejecuta los comandos desde Git Bash. Para reproducir la instalación, usa `npm ci` con el archivo
+de bloqueo de la revisión que vas a validar.
 
 ```bash
+git clone --branch develop https://github.com/studelyx/studelyx-backend.git
+cd studelyx-backend
 npm ci
 ```
 
-Crear el archivo `.env` únicamente si todavía no existe:
+## Variables de entorno
+
+Crea `.env` a partir de la [plantilla](.env.example) solo si todavía no existe.
 
 ```bash
 if [ ! -e .env ]; then
   cp .env.example .env
-else
-  echo "El archivo .env ya existe. Se conserva su configuración."
 fi
 ```
 
-Completar las variables con las credenciales autorizadas
-para el entorno correspondiente.
+Completa la configuración local sin publicar credenciales, enlaces de acceso ni secretos en Git.
+Usa secretos aleatorios e independientes para JWT y los límites de solicitudes.
 
-### Variables de entorno
+| Variable                                     | Uso                                                                                           |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `NODE_ENV`                                   | `development`, `test` o `production`. Por defecto, `development`.                             |
+| `PORT`                                       | Puerto HTTP. Por defecto, `3000`.                                                             |
+| `FRONTEND_URL`                               | Origen del frontend, sin ruta, parámetros ni fragmento. HTTPS explícito en producción.        |
+| `DATABASE_URL`                               | Conexión PostgreSQL de la aplicación y del seed.                                              |
+| `DIRECT_URL`                                 | Conexión de Prisma para las migraciones.                                                      |
+| `JWT_ACCESS_SECRET`                          | Secreto de firma de al menos 32 bytes UTF-8.                                                  |
+| `AUTH_RATE_LIMIT_SECRET`                     | Clave HMAC de 64 caracteres hexadecimales en minúsculas.                                      |
+| `INITIAL_USD_BALANCE`                        | Saldo ficticio no negativo, hasta 12 dígitos enteros y 2 decimales. Sin valor predeterminado. |
+| `AWS_REGION`, `SES_FROM_EMAIL`               | Región y remitente autorizado de SES.                                                         |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Solo si el entorno suministra credenciales de AWS por variables.                              |
 
-| Variable                 | Descripción                            |
-| ------------------------ | -------------------------------------- |
-| `NODE_ENV`               | Entorno de ejecución.                  |
-| `PORT`                   | Puerto HTTP del backend.               |
-| `FRONTEND_URL`           | Origen autorizado del frontend.        |
-| `DATABASE_URL`           | Conexión PostgreSQL de la aplicación.  |
-| `DIRECT_URL`             | Conexión PostgreSQL para migraciones.  |
-| `JWT_ACCESS_SECRET`      | Secreto de firma de los access tokens. |
-| `AUTH_RATE_LIMIT_SECRET` | Secreto HMAC del rate limiting.        |
-| `INITIAL_USD_BALANCE`    | Saldo ficticio inicial en USD.         |
-| `AWS_REGION`             | Región de AWS SES.                     |
-| `SES_FROM_EMAIL`         | Remitente autorizado para correos.     |
-| `AWS_ACCESS_KEY_ID`      | Credencial AWS, cuando corresponda.    |
-| `AWS_SECRET_ACCESS_KEY`  | Credencial AWS, cuando corresponda.    |
+En desarrollo y pruebas, el origen predeterminado es `http://localhost:5173`.
+Usa el mismo nombre de host para el frontend y la API local para mantener el ámbito de las cookies.
 
-Requisitos:
+## PostgreSQL, Prisma y monedas
 
-- `JWT_ACCESS_SECRET`: mínimo 32 bytes UTF-8.
-- `AUTH_RATE_LIMIT_SECRET`: 64 caracteres hexadecimales en minúsculas.
-- Ambos secretos deben ser independientes.
-- `INITIAL_USD_BALANCE`: importe no negativo, con hasta 12 dígitos
-  enteros y dos decimales. No tiene valor predeterminado.
-- No incluir credenciales ni secretos reales en Git.
+El [esquema](prisma/schema.prisma) define los modelos. La [configuración de Prisma](prisma7.config.ts)
+indica dónde están las [migraciones](prisma/migrations/) y cómo ejecutar el [seed](prisma/seed.ts).
 
-## Base de datos
-
-| Entorno          | Propósito                       |
-| ---------------- | ------------------------------- |
-| `studelyx-dev`   | Desarrollo compartido.          |
-| `studelyx-test`  | Validación de funcionalidades.  |
-| PostgreSQL local | Pruebas aisladas de desarrollo. |
-
-Para las conexiones Supabase se utiliza el Transaction Pooler
-en el puerto `6543` para la aplicación y una conexión directa
-o Session Pooler en el puerto `5432` para migraciones.
-
-Las conexiones remotas deben utilizar TLS con validación del
-certificado y las sesiones de PostgreSQL deben operar en UTC.
-
-La Data API permanece deshabilitada en los entornos compartidos.
-Los roles `anon` y `authenticated` no deben tener privilegios
-innecesarios sobre las tablas de la aplicación.
-
-Verificar siempre el entorno antes de ejecutar migraciones,
-seeds u operaciones que modifiquen registros.
-
-### Prisma
-
-Generar el cliente:
-
-```bash
-npx --no-install prisma generate --config prisma7.config.ts
-```
-
-Validar el esquema y consultar el estado de las migraciones:
+Valida el esquema y genera el cliente en `src/generated/prisma` antes de iniciar la aplicación,
+comprobar tipos o ejecutar las pruebas. Repite la generación cuando cambie el esquema.
 
 ```bash
 npx --no-install prisma validate --config prisma7.config.ts
-npx --no-install prisma migrate status --config prisma7.config.ts
+npx --no-install prisma generate --config prisma7.config.ts
 ```
 
-Las migraciones versionadas se encuentran en `prisma/migrations/`.
-
-No aplicar migraciones ni seeds en bases compartidas sin
-coordinación previa con el equipo.
-
-El seed configura las monedas USD, PEN, ARS y COP.
-El saldo inicial se asigna durante el registro del usuario.
-
-## Ejecución
-
-Modo desarrollo:
+**Solo para una base local aislada.** Antes de aplicar las migraciones versionadas y cargar
+las monedas, confirma que `DIRECT_URL` y `DATABASE_URL` apuntan a la misma base local en UTC.
+Estos comandos escriben en PostgreSQL. Evita ejecutarlos en entornos compartidos.
 
 ```bash
-npm run dev
+npx --no-install prisma migrate deploy --config prisma7.config.ts &&
+  npx --no-install prisma migrate status --config prisma7.config.ts &&
+  npx --no-install prisma db seed --config prisma7.config.ts
 ```
 
-El servidor utiliza por defecto:
+El registro requiere USD, PEN, ARS y COP activas. El seed crea o actualiza las monedas y conserva
+el estado de actividad de las existentes. Al registrar una cuenta, la API crea la billetera con
+el saldo configurado en USD y los otros tres balances en cero.
 
-```text
-http://localhost:3000
-```
+En entornos compartidos, usa TLS con validación de certificado, sesiones en UTC y roles con
+privilegios mínimos. Mantén deshabilitada la Data API de Supabase y coordina los cambios con el equipo.
 
-Compilar y ejecutar:
+## Desarrollo y validación
 
-```bash
-npm run build
-npm start
-```
+Desde la raíz del repositorio, ejecuta `npm run dev` para iniciar la API con recarga automática.
+El servidor local usa por defecto `http://localhost:3000`.
 
-## API REST
+| Comando                    | Función                                                    |
+| -------------------------- | ---------------------------------------------------------- |
+| `npm run dev`              | Inicia el servidor en desarrollo con tsx.                  |
+| `npm run build`            | Compila TypeScript en `dist/`.                             |
+| `npm start`                | Ejecuta el servidor compilado.                             |
+| `npm run typecheck`        | Comprueba los tipos de la aplicación sin generar archivos. |
+| `npm run typecheck:seed`   | Comprueba los tipos del seed de monedas.                   |
+| `npm run typecheck:all`    | Incluye aplicación, pruebas, scripts y configuración.      |
+| `npm test`                 | Ejecuta una vez la suite de Vitest.                        |
+| `npm run test:watch`       | Ejecuta Vitest en modo interactivo.                        |
+| `npm run format:check`     | Comprueba el formato con Prettier.                         |
+| `npm run format`           | Aplica el formato y modifica los archivos incluidos.       |
+| `npm run validate:openapi` | Valida el contrato OpenAPI con Redocly CLI.                |
 
-La documentación técnica se encuentra en
-[`docs/api/openapi.yaml`](docs/api/openapi.yaml).
+Para validar OpenAPI sin telemetría desde Git Bash, ejecuta
+`REDOCLY_TELEMETRY=off npm run validate:openapi`.
 
-### Auth & Users
+**Pruebas automatizadas.** La versión validada de Auth & Users cuenta con 674 pruebas aprobadas
+en 16 archivos. Vitest y Supertest comprueban la lógica y los contratos HTTP con servicios simulados.
 
-| Método | Endpoint                 | Funcionalidad                     |
-| ------ | ------------------------ | --------------------------------- |
-| GET    | `/api/health`            | Estado del servicio.              |
-| POST   | `/api/auth/register`     | Registro de usuario.              |
-| POST   | `/api/auth/login`        | Inicio de sesión.                 |
-| POST   | `/api/auth/verify-email` | Verificación de correo.           |
-| POST   | `/api/auth/refresh`      | Renovación de sesión.             |
-| POST   | `/api/auth/logout`       | Cierre de sesión.                 |
-| GET    | `/api/auth/me`           | Consulta del usuario autenticado. |
+**Validaciones funcionales manuales.** Los scripts externos utilizan la aplicación y PostgreSQL
+reales con datos sintéticos y SES simulado. Requieren una base local aislada porque crean y
+eliminan registros y adquieren bloqueos. Se ejecutan por separado de `npm test`. El informe técnico
+externo en PDF cubrirá la preparación de PostgreSQL y las alternativas de reproducción.
 
-### Autenticación y seguridad
+El script `scripts/send-test-email.ts` realiza un envío real mediante SES. Úsalo únicamente con
+un destinatario autorizado.
 
-- Contraseñas protegidas mediante bcrypt.
-- Access tokens JWT con vigencia de 15 minutos.
-- Sesiones persistentes con vigencia máxima de siete días.
-- Refresh tokens almacenados mediante hash y rotados en cada renovación.
-- Cookie `HttpOnly`, `SameSite=Lax` y `Secure` en producción.
-- Revocación de sesiones ante reutilización de refresh tokens.
-- Cierre de sesión mediante cookie o access token válido.
-- Rate limiting persistente en PostgreSQL.
-- Validación del origen autorizado en operaciones mediante cookies.
+### Integración continua
 
-Para consumir la API desde el frontend, utilizar
-`credentials: 'include'` en login, refresh y logout,
-y evitar renovaciones simultáneas de la misma sesión.
+El [workflow de GitHub Actions](.github/workflows/ci.yml) se activa en pull requests hacia
+`develop` y `main`. Audita las dependencias, valida el esquema de Prisma, genera el cliente y
+comprueba el formato, OpenAPI y los tipos. También ejecuta las pruebas automatizadas y compila
+el backend. Las validaciones manuales con PostgreSQL quedan fuera de CI. El workflow no usa
+bases de datos compartidas ni credenciales reales de AWS y no realiza despliegues.
 
-Las rutas protegidas utilizan:
+## Endpoints implementados
 
-```http
-Authorization: Bearer <access_token>
-```
+| Método | Ruta                            | Función                                                         |
+| ------ | ------------------------------- | --------------------------------------------------------------- |
+| GET    | `/api/health`                   | Comprueba que la API responde.                                  |
+| POST   | `/api/auth/register`            | Crea la cuenta y la billetera e intenta enviar la verificación. |
+| POST   | `/api/auth/login`               | Inicia una sesión.                                              |
+| POST   | `/api/auth/verify-email`        | Verifica el correo mediante un enlace.                          |
+| POST   | `/api/auth/resend-verification` | Solicita otro enlace de verificación.                           |
+| POST   | `/api/auth/forgot-password`     | Solicita un enlace de recuperación.                             |
+| POST   | `/api/auth/reset-password`      | Restablece la contraseña y revoca las sesiones anteriores.      |
+| POST   | `/api/auth/refresh`             | Rota el refresh token y renueva el acceso.                      |
+| POST   | `/api/auth/logout`              | Revoca la sesión identificada.                                  |
+| GET    | `/api/auth/me`                  | Consulta los datos del usuario autenticado.                     |
 
-La configuración de cookies y proxies debe verificarse
-con los dominios e infraestructura definitivos antes del despliegue.
+## Contrato de la API
 
-## Pruebas y calidad
+[OpenAPI 3.1](docs/api/openapi.yaml) es el contrato principal para integrar el frontend.
+Consulta allí los cuerpos JSON, las respuestas, las cabeceras, los requisitos de autenticación
+y los límites por operación. Para gestionar errores, utiliza el estado HTTP y `error.code`.
+Ante un HTTP 429, respeta el tiempo indicado en `Retry-After`.
 
-```bash
-npm test
-npm run typecheck:all
-npm run build
-npm run format:check
-git diff --check
-```
+## Seguridad y sesiones
 
-Las pruebas deben ejecutarse sin utilizar datos reales ni modificar
-los entornos compartidos.
+- Las contraseñas nuevas requieren al menos 8 puntos de código Unicode y admiten hasta 72 bytes
+  UTF-8. El login acepta contraseñas históricas desde un carácter. Se conservan los espacios y
+  no se normaliza la contraseña. El backend usa bcrypt con factor de trabajo 12.
+- El registro, la verificación y el restablecimiento no inician sesión automáticamente.
+  Los enlaces duran 30 minutos. Completar la operación invalida los demás enlaces pendientes
+  del mismo tipo para esa cuenta.
+- El JWT de acceso dura 15 minutos. Envía `Authorization: Bearer <accessToken>` en las rutas
+  protegidas. El backend comprueba que la sesión asociada siga activa.
+- La sesión dura como máximo siete días. La cookie `studelyx_refresh` utiliza `HttpOnly`,
+  `SameSite=Lax`, `Path=/api/auth` y `Secure` en producción. El backend almacena el hash del
+  refresh token y lo rota en cada renovación sin ampliar la duración de la sesión.
+- Usa `credentials: 'include'` en login, refresh y logout. Las operaciones mediante cookie
+  requieren el origen autorizado. Coordina una sola renovación por sesión, incluso entre
+  pestañas, porque reutilizar un refresh token consumido revoca la sesión.
+- El logout prioriza la cookie y admite Bearer si la cookie está ausente. Tras restablecer
+  la contraseña, descarta el acceso anterior y solicita un nuevo login.
 
-## Estado del desarrollo
+## Estado del proyecto
 
-El módulo Auth & Users se encuentra en desarrollo.
-
-Pendientes:
-
-- Reenvío de verificación de correo.
-- Recuperación y restablecimiento de contraseña.
-- Google OAuth.
-- Reglas de completitud del perfil.
-- Validación e integración final.
-
-La rama `develop` se utiliza para la integración del equipo.
-Las funcionalidades se desarrollan en sus respectivas ramas
-y se incorporan mediante Pull Request.
+Auth & Users incluye registro, verificación de correo, recuperación de contraseña y gestión
+de sesiones. Quedan pendientes Google OAuth y las reglas de completitud del perfil.
+Antes del despliegue, valida las cookies y la identificación de IP con los dominios y proxies
+definitivos. El equipo integra los cambios en `develop` mediante pull requests.

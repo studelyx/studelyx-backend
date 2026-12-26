@@ -42,9 +42,14 @@ const emailSchema = z
   .max(254, 'El correo es demasiado largo.')
   .email('Escribe un correo electrónico válido.');
 
-const passwordSchema = z
+// Política compartida para nuevas contraseñas.
+// Contamos puntos de código Unicode y respetamos el límite de bytes de bcrypt.
+export const passwordSchema = z
   .string()
-  .min(12, 'La contraseña debe tener al menos 12 caracteres.')
+  .refine(
+    (password) => Array.from(password).length >= 8,
+    'La contraseña debe tener al menos 8 caracteres.',
+  )
   .max(72, 'La contraseña es demasiado larga.')
   .refine(
     (password) => Buffer.byteLength(password, 'utf8') <= 72,
@@ -116,6 +121,15 @@ export const loginSchema = z
 export const emailRequestSchema = z
   .object({
     email: emailSchema,
+  })
+  .strict();
+
+export const resetPasswordSchema = z
+  .object({
+    // El servicio valida el formato y la vigencia del token para
+    // mantener un error uniforme de enlace de recuperación inválido.
+    token: z.string(),
+    newPassword: passwordSchema,
   })
   .strict();
 

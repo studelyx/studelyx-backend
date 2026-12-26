@@ -10,9 +10,14 @@ import { sendEmailVerification } from './auth.email-verification.js';
 import { AuthError, parseRequestBody } from './auth.errors.js';
 import { getCurrentUser, loginUser } from './auth.login.js';
 import { enforceAuthRateLimit, getAuthClientIp } from './auth.middleware.js';
-import { requestPasswordReset } from './auth.password-reset.js';
+import { requestPasswordReset, resetPassword } from './auth.password-reset.js';
 import { registerUser } from './auth.register.js';
-import { emailRequestSchema, loginSchema, registerSchema } from './auth.schemas.js';
+import {
+  emailRequestSchema,
+  loginSchema,
+  registerSchema,
+  resetPasswordSchema,
+} from './auth.schemas.js';
 import { refreshAuthSession } from './auth.session.js';
 
 export const registerController: RequestHandler = async (req, res, next) => {
@@ -114,6 +119,25 @@ export const forgotPasswordController: RequestHandler = async (req, res, next) =
       data: {
         message:
           'Si existe una cuenta elegible asociada a este correo, podrás recibir un enlace para restablecer tu contraseña.',
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const resetPasswordController: RequestHandler = async (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+
+  try {
+    const { token, newPassword } = parseRequestBody(resetPasswordSchema, req.body);
+
+    await resetPassword(token, newPassword);
+
+    res.status(200).json({
+      data: {
+        passwordReset: true,
+        message: 'Tu contraseña fue restablecida correctamente. Inicia sesión nuevamente.',
       },
     });
   } catch (error) {

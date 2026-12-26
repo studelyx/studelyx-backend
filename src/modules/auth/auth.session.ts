@@ -17,6 +17,10 @@ type AccountStatus = {
   emailVerifiedAt: Date | null;
 };
 
+type LockedLoginUser = AccountStatus & {
+  passwordHash: string | null;
+};
+
 function unauthorizedSession(): AuthError {
   return new AuthError(
     401,
@@ -41,41 +45,75 @@ function assertEligibleAccount(account: AccountStatus): void {
   }
 }
 
-export async function createAuthSession(userId: string, accessTokens: AccessTokenIssuer) {
+export async function createAuthSession(
+  userId: string,
+  expectedPasswordHash: string,
+  accessTokens: AccessTokenIssuer,
+) {
   const refresh = createOpaqueToken();
 
   const expiresAt = new Date(Date.now() + SESSION_DURATION_MS);
 
-  return prisma.$transaction(async (transaction) => {
-    const session = await transaction.authSession.create({
-      data: {
-        userId,
-        expiresAt,
+  return prisma.$transaction(
+    async (transaction) => {
+      // Coordinamos la creación de sesiones con los cambios de contraseña.
+      // La comparación bcrypt ya se realizó antes de adquirir este bloqueo.
+      const [lockedUser] = await transaction.$queryRaw<LockedLoginUser[]>`
+        SELECT "passwordHash", "isActive", "emailVerifiedAt"
+        FROM "public"."User"
+        WHERE "id" = ${userId}
+        FOR UPDATE
+      `;
 
-        refreshTokens: {
-          create: {
-            tokenHash: refresh.tokenHash,
-            expiresAt,
+      // Una contraseña validada anteriormente puede haber cambiado
+      // mientras el inicio de sesión esperaba adquirir el bloqueo.
+      if (
+        !lockedUser ||
+        !lockedUser.passwordHash ||
+        lockedUser.passwordHash !== expectedPasswordHash
+      ) {
+        throw new AuthError(
+          401,
+          'INVALID_CREDENTIALS',
+          'El correo o la contraseña no son correctos.',
+        );
+      }
+
+      assertEligibleAccount(lockedUser);
+
+      const session = await transaction.authSession.create({
+        data: {
+          userId,
+          expiresAt,
+
+          refreshTokens: {
+            create: {
+              tokenHash: refresh.tokenHash,
+              expiresAt,
+            },
           },
         },
-      },
 
-      select: {
-        id: true,
-        expiresAt: true,
-      },
-    });
+        select: {
+          id: true,
+          expiresAt: true,
+        },
+      });
 
-    const access = accessTokens.issue(userId, session.id);
+      const access = accessTokens.issue(userId, session.id);
 
-    // El controlador colocará refreshToken en una
-    // cookie HttpOnly; no debe devolverlo en el JSON.
-    return {
-      ...access,
-      refreshToken: refresh.token,
-      refreshExpiresAt: session.expiresAt,
-    };
-  });
+      // El controlador colocará refreshToken en una
+      // cookie HttpOnly; no debe devolverlo en el JSON.
+      return {
+        ...access,
+        refreshToken: refresh.token,
+        refreshExpiresAt: session.expiresAt,
+      };
+    },
+    {
+      isolationLevel: 'ReadCommitted',
+    },
+  );
 }
 
 export async function refreshAuthSession(refreshToken: unknown, accessTokens: AccessTokenIssuer) {

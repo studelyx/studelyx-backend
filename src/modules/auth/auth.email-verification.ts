@@ -1,5 +1,6 @@
 import { prisma } from '../../config/database.js';
 import { env } from '../../config/env.js';
+import type { Prisma } from '../../generated/prisma/client.js';
 import { sendEmail } from '../../services/email.service.js';
 import { AuthError } from './auth.errors.js';
 import { createOpaqueToken, hashOpaqueToken } from './auth.tokens.js';
@@ -28,29 +29,58 @@ function invalidVerificationToken() {
   );
 }
 
+async function lockPendingUser(transaction: Prisma.TransactionClient, userId: string) {
+  const [user] = await transaction.$queryRaw<VerificationUser[]>`
+    SELECT "id", "email", "isActive", "emailVerifiedAt"
+    FROM "public"."User"
+    WHERE "id" = ${userId}
+    FOR UPDATE
+  `;
+
+  if (!user || !user.isActive || user.emailVerifiedAt !== null) {
+    return null;
+  }
+
+  return user;
+}
+
 async function deliverEmailVerification(user: VerificationUser | null): Promise<boolean> {
   if (!user || !user.isActive || user.emailVerifiedAt) {
     return false;
   }
 
-  const { token, tokenHash } = createOpaqueToken();
+  const prepared = await prisma.$transaction(
+    async (transaction) => {
+      const lockedUser = await lockPendingUser(transaction, user.id);
 
-  const expiresAt = new Date(Date.now() + VERIFICATION_DURATION_MS);
+      if (!lockedUser || lockedUser.email !== user.email) {
+        return null;
+      }
+
+      const { token, tokenHash } = createOpaqueToken();
+      const verification = await transaction.emailVerificationToken.create({
+        data: {
+          userId: lockedUser.id,
+          tokenHash,
+          expiresAt: new Date(Date.now() + VERIFICATION_DURATION_MS),
+        },
+        select: {
+          id: true,
+        },
+      });
+
+      return { id: verification.id, token };
+    },
+    { isolationLevel: 'ReadCommitted' },
+  );
+
+  if (!prepared) {
+    return false;
+  }
 
   const verificationUrl = new URL('/verify-email', env.FRONTEND_URL);
 
-  verificationUrl.searchParams.set('token', token);
-
-  const verification = await prisma.emailVerificationToken.create({
-    data: {
-      userId: user.id,
-      tokenHash,
-      expiresAt,
-    },
-    select: {
-      id: true,
-    },
-  });
+  verificationUrl.searchParams.set('token', prepared.token);
 
   try {
     await sendEmail({
@@ -75,7 +105,7 @@ async function deliverEmailVerification(user: VerificationUser | null): Promise<
     try {
       await prisma.emailVerificationToken.deleteMany({
         where: {
-          id: verification.id,
+          id: prepared.id,
           usedAt: null,
         },
       });
@@ -126,56 +156,73 @@ export async function verifyEmail(token: unknown): Promise<void> {
     throw invalidVerificationToken();
   }
 
-  await prisma.$transaction(async (transaction) => {
-    const now = new Date();
-
-    const verification = await transaction.emailVerificationToken.findUnique({
-      where: {
-        tokenHash,
-      },
-      select: {
-        id: true,
-        userId: true,
-        expiresAt: true,
-        usedAt: true,
-      },
-    });
-
-    if (!verification || verification.usedAt || verification.expiresAt <= now) {
-      throw invalidVerificationToken();
-    }
-
-    // Solo una solicitud puede consumir este token.
-    const consumed = await transaction.emailVerificationToken.updateMany({
-      where: {
-        id: verification.id,
-        usedAt: null,
-        expiresAt: {
-          gt: now,
+  await prisma.$transaction(
+    async (transaction) => {
+      // Esta lectura identifica la cuenta sin bloquear primero la fila del token.
+      const verification = await transaction.emailVerificationToken.findUnique({
+        where: { tokenHash },
+        select: {
+          id: true,
+          userId: true,
+          expiresAt: true,
+          usedAt: true,
         },
-      },
-      data: {
-        usedAt: now,
-      },
-    });
+      });
 
-    if (consumed.count !== 1) {
-      throw invalidVerificationToken();
-    }
+      if (!verification || verification.usedAt || verification.expiresAt.getTime() <= Date.now()) {
+        throw invalidVerificationToken();
+      }
 
-    const updated = await transaction.user.updateMany({
-      where: {
-        id: verification.userId,
-        isActive: true,
-        emailVerifiedAt: null,
-      },
-      data: {
-        emailVerifiedAt: now,
-      },
-    });
+      const user = await lockPendingUser(transaction, verification.userId);
 
-    if (updated.count !== 1) {
-      throw invalidVerificationToken();
-    }
-  });
+      if (!user) {
+        throw invalidVerificationToken();
+      }
+
+      const now = new Date();
+
+      if (verification.expiresAt <= now) {
+        throw invalidVerificationToken();
+      }
+
+      const consumed = await transaction.emailVerificationToken.updateMany({
+        where: {
+          id: verification.id,
+          userId: user.id,
+          tokenHash,
+          usedAt: null,
+          expiresAt: { gt: now },
+        },
+        data: { usedAt: now },
+      });
+
+      if (consumed.count !== 1) {
+        throw invalidVerificationToken();
+      }
+
+      const updated = await transaction.user.updateMany({
+        where: {
+          id: user.id,
+          isActive: true,
+          emailVerifiedAt: null,
+        },
+        data: { emailVerifiedAt: now },
+      });
+
+      if (updated.count !== 1) {
+        throw invalidVerificationToken();
+      }
+
+      await transaction.emailVerificationToken.updateMany({
+        where: { userId: user.id, usedAt: null },
+        data: { usedAt: now },
+      });
+
+      // Una escritura posterior al bloqueo del usuario también puede haber esperado.
+      if (verification.expiresAt.getTime() <= Date.now()) {
+        throw invalidVerificationToken();
+      }
+    },
+    { isolationLevel: 'ReadCommitted' },
+  );
 }

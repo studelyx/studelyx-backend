@@ -42,6 +42,7 @@ describe('Servicio de rate limiting de autenticación', () => {
     ['resendVerificationEmail', ['estudiante@example.com'], 3],
     ['forgotPasswordIp', ['192.0.2.1'], 20],
     ['forgotPasswordEmail', ['estudiante@example.com'], 3],
+    ['resetPasswordIp', ['192.0.2.1'], 20],
   ] as const)('aplica la política %s con su límite correspondiente', async (policy, ids, limit) => {
     await expect(consumeAuthRateLimit(policy, ids)).resolves.toEqual({
       allowed: true,
@@ -122,6 +123,55 @@ describe('Servicio de rate limiting de autenticación', () => {
     expect(new Set(keys).size).toBe(6);
   });
 
+  it('mantiene un contador independiente para el restablecimiento de contraseña', async () => {
+    const policies = [
+      'loginIp',
+      'registerIp',
+      'verifyEmailIp',
+      'refreshIp',
+      'logoutIp',
+      'resendVerificationIp',
+      'forgotPasswordIp',
+      'resetPasswordIp',
+    ] as const;
+
+    for (const policy of policies) {
+      await consumeAuthRateLimit(policy, ['192.0.2.1']);
+    }
+
+    const keys = mocks.queryRaw.mock.calls.map((call) => call[1]);
+
+    expect(mocks.queryRaw).toHaveBeenCalledTimes(policies.length);
+    expect(new Set(keys).size).toBe(policies.length);
+  });
+
+  it('separa los contadores de restablecimiento según la IP', async () => {
+    await consumeAuthRateLimit('resetPasswordIp', ['192.0.2.1']);
+    await consumeAuthRateLimit('resetPasswordIp', ['192.0.2.2']);
+    await consumeAuthRateLimit('resetPasswordIp', ['192.0.2.1']);
+
+    const firstKey = mocks.queryRaw.mock.calls[0]?.[1];
+    const secondKey = mocks.queryRaw.mock.calls[1]?.[1];
+    const thirdKey = mocks.queryRaw.mock.calls[2]?.[1];
+
+    expect(firstKey).toMatch(/^[0-9a-f]{64}$/);
+    expect(secondKey).toMatch(/^[0-9a-f]{64}$/);
+
+    expect(firstKey).not.toBe(secondKey);
+    expect(firstKey).toBe(thirdKey);
+  });
+
+  it('rechaza identificadores adicionales en la política de restablecimiento', async () => {
+    await expect(
+      consumeAuthRateLimit('resetPasswordIp', ['192.0.2.1', 'otro-identificador']),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: 'SERVICE_UNAVAILABLE',
+    });
+
+    expect(mocks.queryRaw).not.toHaveBeenCalled();
+  });
+
   it('permite una solicitud que alcanza exactamente el límite', async () => {
     mocks.queryRaw.mockResolvedValue([
       {
@@ -188,6 +238,7 @@ describe('Servicio de rate limiting de autenticación', () => {
     ['resendVerificationEmail', ['estudiante@example.com'], 3],
     ['forgotPasswordIp', ['192.0.2.1'], 20],
     ['forgotPasswordEmail', ['estudiante@example.com'], 3],
+    ['resetPasswordIp', ['192.0.2.1'], 20],
   ] as const)('permite exactamente el límite de %s', async (policy, identifiers, limit) => {
     mocks.queryRaw.mockResolvedValue([
       {
@@ -206,6 +257,7 @@ describe('Servicio de rate limiting de autenticación', () => {
     ['resendVerificationEmail', ['estudiante@example.com'], 4],
     ['forgotPasswordIp', ['192.0.2.1'], 21],
     ['forgotPasswordEmail', ['estudiante@example.com'], 4],
+    ['resetPasswordIp', ['192.0.2.1'], 21],
   ] as const)(
     'rechaza solicitudes que superan la política %s',
     async (policy, identifiers, attempts) => {

@@ -5,6 +5,10 @@ import { z } from 'zod';
 const jwtAccessSecretSchema = z
   .string()
   .refine(
+    (value) => value.trim().length > 0,
+    'JWT_ACCESS_SECRET no puede contener únicamente espacios.',
+  )
+  .refine(
     (value) => Buffer.byteLength(value, 'utf8') >= 32,
     'JWT_ACCESS_SECRET debe contener al menos 32 bytes UTF-8',
   );
@@ -33,7 +37,18 @@ const initialUsdBalanceSchema = z
 export function readJwtAccessSecret(source: NodeJS.ProcessEnv = process.env): string | undefined {
   const result = jwtAccessSecretSchema.safeParse(source.JWT_ACCESS_SECRET);
 
-  return result.success ? result.data : undefined;
+  if (!result.success) {
+    return undefined;
+  }
+
+  // Una configuración JWT incorrecta no desactiva el limitador.
+  const rateLimitSecret = readAuthRateLimitSecret(source);
+
+  if (rateLimitSecret !== undefined && result.data === rateLimitSecret) {
+    return undefined;
+  }
+
+  return result.data;
 }
 
 export function readAuthRateLimitSecret(

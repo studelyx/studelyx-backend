@@ -62,7 +62,9 @@ export async function loginUser(input: unknown, accessTokens: AccessTokenIssuer)
     throw new AuthError(403, 'EMAIL_NOT_VERIFIED', 'Debes verificar tu correo electrónico.');
   }
 
-  const session = await createAuthSession(user.id, accessTokens);
+  // La sesión comprobará bajo bloqueo que la contraseña validada
+  // sigue siendo la vigente después de la comparación bcrypt.
+  const session = await createAuthSession(user.id, user.passwordHash, accessTokens);
 
   const { passwordHash: _passwordHash, isActive: _isActive, ...publicUser } = user;
 

@@ -60,6 +60,11 @@ const AUTH_RATE_LIMIT_POLICIES = {
     windowSeconds: 900,
     identifierCount: 1,
   },
+  resetPasswordIp: {
+    limit: 20,
+    windowSeconds: 900,
+    identifierCount: 1,
+  },
 } as const;
 
 export type AuthRateLimitPolicy = keyof typeof AUTH_RATE_LIMIT_POLICIES;

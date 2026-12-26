@@ -7,18 +7,24 @@ info:
     API REST de Studelyx Wallet, una billetera digital
     educativa multidivisa con saldos ficticios.
 
-    El módulo Auth & Users incluye registro, inicio de sesión,
-    verificación de correo, renovación, cierre de sesión
-    y consulta del usuario autenticado.
+    Auth & Users permite registrar cuentas, verificar el correo, reenviar enlaces,
+    recuperar y restablecer la contraseña, iniciar, renovar y cerrar sesiones
+    y consultar los datos del usuario autenticado.
 
-    El reenvío de verificación, recuperación de contraseña,
-    Google OAuth y gestión integral del perfil todavía
-    no están disponibles.
+    Los importes monetarios se representan mediante cadenas decimales y las fechas
+    mediante ISO 8601. Para gestionar errores, el frontend debe usar el estado HTTP
+    y error.code. Los mensajes son para presentación al usuario.
 
-    Los importes monetarios se representan mediante cadenas
-    decimales y las fechas mediante ISO 8601.
+    En las operaciones con cuerpo obligatorio se debe enviar un objeto con
+    Content-Type application/json. El analizador JSON global admite hasta 10 KB.
+    Sus errores 400, 413 y 415 preceden al rate limiting. En esas operaciones,
+    el límite por IP precede a la comprobación del tipo de contenido y a la
+    validación de campos. Los límites por correo usan el correo normalizado.
 
-    Los cuerpos JSON están limitados a 10 KB.
+    Todas las respuestas de /auth llevan Cache-Control: no-store. CORS permite
+    credenciales y expone Retry-After al origen configurado en FRONTEND_URL.
+    Los navegadores deben usar credentials: include en login, refresh y logout.
+    Para /auth/me se envía el access token en Authorization: Bearer <accessToken>.
 
 servers:
   - url: http://localhost:3000/api
@@ -59,6 +65,8 @@ paths:
 
         El teléfono y el código de país son obligatorios.
 
+        El correo, el teléfono y el nickname, si se proporciona, deben ser únicos.
+
         El saldo inicial en USD se configura mediante
         la variable de entorno INITIAL_USD_BALANCE.
         No existe un importe predeterminado.
@@ -68,7 +76,8 @@ paths:
         Intenta enviar un correo de verificación mediante
         AWS SES. Un fallo de correo no revierte el registro.
 
-        No inicia una sesión automáticamente.
+        No inicia sesión automáticamente ni modifica cookies. Si el registro devuelve
+        201 con emailVerificationSent en false, ofrecer el reenvío sin repetir el registro.
 
         Aplica una política de rate limiting de 20 solicitudes
         por IP dentro de una ventana de 900 segundos.
@@ -96,12 +105,17 @@ paths:
             Conflicto de unicidad.
             Códigos posibles: EMAIL_TAKEN, PHONE_TAKEN,
             NICKNAME_TAKEN o USER_ALREADY_EXISTS.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/RateLimitExceeded'
         '503':
@@ -149,6 +163,14 @@ paths:
         Para solicitudes desde el frontend debe utilizarse
         credentials: include o su equivalente en el cliente HTTP.
       security: []
+      parameters:
+        - name: Origin
+          in: header
+          required: false
+          description: Si está presente, debe coincidir con el origen autorizado del frontend.
+          schema:
+            type: string
+          example: http://localhost:5173
       requestBody:
         required: true
         content:
@@ -171,6 +193,9 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           description: INVALID_CREDENTIALS
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
           content:
             application/json:
               schema:
@@ -179,12 +204,17 @@ paths:
           description: |
             ACCOUNT_DISABLED, EMAIL_NOT_VERIFIED
             u ORIGIN_NOT_ALLOWED.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/RateLimitExceeded'
         '503':
@@ -215,7 +245,8 @@ paths:
         El enlace enviado al usuario apunta a
         /verify-email?token=... en el frontend.
 
-        La verificación no inicia una sesión automáticamente.
+        Una verificación satisfactoria invalida los demás enlaces de verificación
+        pendientes de la cuenta. No inicia sesión ni modifica cookies.
 
         Aplica una política de rate limiting de 30 solicitudes
         por IP dentro de una ventana de 900 segundos.
@@ -238,22 +269,10 @@ paths:
                 $ref: '#/components/schemas/VerifyEmailResponse'
         '400':
           description: |
-            VALIDATION_ERROR, INVALID_JSON
-            o INVALID_VERIFICATION_TOKEN.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '413':
-          $ref: '#/components/responses/PayloadTooLarge'
-        '429':
-          $ref: '#/components/responses/RateLimitExceeded'
-        '503':
-          description: |
-            SERVICE_UNAVAILABLE.
-
-            El mecanismo de rate limiting no está disponible
-            temporalmente.
+            INVALID_JSON para JSON incorrecto. VALIDATION_ERROR si el cuerpo no es válido,
+            incluido un token con formato distinto de 64 caracteres hexadecimales en minúsculas.
+            INVALID_VERIFICATION_TOKEN si el enlace bien formado no existe, ya fue utilizado,
+            venció o la cuenta no es elegible.
           headers:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
@@ -261,6 +280,162 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '503':
+          $ref: '#/components/responses/RateLimitUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/resend-verification:
+    post:
+      tags: [Auth]
+      summary: Reenviar el enlace de verificación
+      operationId: resendEmailVerification
+      description: |
+        Solicita otro enlace para una cuenta activa con correo pendiente de verificación.
+        El enlace dura 30 minutos. El reenvío conserva la vigencia de los enlaces
+        anteriores hasta que se verifique el correo.
+        No inicia sesión ni modifica cookies.
+
+        En 900 segundos admite 20 solicitudes por IP y 3 por correo normalizado.
+        Los contadores son independientes de los demás endpoints.
+      security: []
+      requestBody:
+        $ref: '#/components/requestBodies/EmailRequest'
+      responses:
+        '202':
+          description: Respuesta genérica que no confirma la existencia de la cuenta ni el envío.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmailRequestAccepted'
+              example:
+                data:
+                  message: Si existe una cuenta pendiente de verificación asociada a este correo, podrás recibir un nuevo enlace.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '503':
+          $ref: '#/components/responses/RateLimitUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Solicitar un enlace de recuperación
+      operationId: requestPasswordReset
+      description: |
+        Solicita un enlace para una cuenta activa con correo verificado y contraseña local.
+        El correo dirige al frontend a /reset-password?token=... y el enlace dura 30 minutos.
+        La solicitud conserva los enlaces anteriores, la contraseña y las sesiones vigentes.
+        No modifica cookies.
+
+        En 900 segundos admite 20 solicitudes por IP y 3 por correo normalizado.
+        Los contadores son independientes de los demás endpoints.
+      security: []
+      requestBody:
+        $ref: '#/components/requestBodies/EmailRequest'
+      responses:
+        '202':
+          description: Respuesta genérica que no confirma la existencia de la cuenta ni el envío.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmailRequestAccepted'
+              example:
+                data:
+                  message: Si existe una cuenta elegible asociada a este correo, podrás recibir un enlace para restablecer tu contraseña.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '503':
+          $ref: '#/components/responses/RateLimitUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Restablecer la contraseña mediante un enlace de recuperación
+      operationId: resetPassword
+      description: |
+        Recibe el token de la página /reset-password del frontend y la nueva contraseña.
+        Al confirmar el cambio, consume el token, invalida los demás enlaces de recuperación
+        pendientes y revoca todas las sesiones anteriores del usuario. Sus access tokens
+        y refresh tokens dejan de autorizar operaciones.
+
+        El fallo de la notificación posterior por correo no revierte el cambio.
+        No inicia sesión, no emite JWT y no establece ni elimina cookies.
+        El frontend debe descartar las credenciales anteriores y solicitar un nuevo login.
+
+        Admite 20 solicitudes por IP en 900 segundos, con un contador independiente.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetPasswordRequest'
+      responses:
+        '200':
+          description: Contraseña restablecida y sesiones anteriores revocadas
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResetPasswordResponse'
+        '400':
+          description: |
+            INVALID_JSON para JSON incorrecto. VALIDATION_ERROR si faltan campos,
+            sus tipos son incorrectos, hay propiedades adicionales o la contraseña
+            no cumple la política.
+
+            Con un cuerpo válido, el servicio devuelve INVALID_PASSWORD_RESET_TOKEN
+            si el token textual tiene un formato incorrecto, no existe, ya fue utilizado,
+            venció o la cuenta dejó de ser elegible.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: INVALID_PASSWORD_RESET_TOKEN
+                  message: El enlace de recuperación no es válido, ya fue utilizado o ha vencido.
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimitExceeded'
+        '503':
+          $ref: '#/components/responses/RateLimitUnavailable'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -273,8 +448,8 @@ paths:
         Renueva el access token mediante la cookie HttpOnly
         studelyx_refresh.
 
-        No requiere un access token válido ni recibe
-        el refresh token en el cuerpo de la solicitud.
+        No requiere cuerpo, Content-Type ni access token. Solo se utiliza el refresh
+        token de la cookie. Los errores del analizador JSON conservan la cookie.
 
         El encabezado Origin debe estar presente y coincidir
         exactamente con FRONTEND_URL.
@@ -297,8 +472,8 @@ paths:
 
         El refresh token no se incluye en el JSON.
 
-        El frontend debe utilizar credentials: include
-        y evitar renovaciones concurrentes de la misma sesión.
+        El frontend debe usar credentials: include y compartir una única renovación
+        en curso por sesión, incluso entre pestañas que comparten la cookie.
 
         No se debe repetir indiscriminadamente una renovación
         cuando el resultado de la solicitud anterior es incierto.
@@ -329,6 +504,9 @@ paths:
                 $ref: '#/components/schemas/RefreshResponse'
         '400':
           description: INVALID_JSON
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
           content:
             application/json:
               schema:
@@ -374,6 +552,8 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/RateLimitExceeded'
         '503':
@@ -432,9 +612,8 @@ paths:
         Las solicitudes exclusivamente mediante Bearer pueden
         omitir Origin. Si lo incluyen, debe estar autorizado.
 
-        El cierre mediante cookie tiene una política independiente
-        de rate limiting de 100 solicitudes por IP dentro de una
-        ventana de 900 segundos.
+        El cierre mediante cookie de formato válido admite 100 solicitudes por IP
+        en 900 segundos. Este límite no se aplica al cierre exclusivo mediante Bearer.
 
         Una cookie malformada o duplicada se rechaza.
         No se recurre a un Bearer alternativo en esta situación.
@@ -453,8 +632,8 @@ paths:
         El frontend debe utilizar preferentemente la cookie
         mediante credentials: include.
 
-        No recibe identificadores de usuario, sesión ni tokens
-        mediante el cuerpo de la solicitud.
+        No requiere cuerpo ni Content-Type. Los errores del analizador JSON
+        conservan la cookie. Las credenciales se leen de la cookie o de Authorization.
       security:
         - refreshCookieAuth: []
         - bearerAuth: []
@@ -482,6 +661,9 @@ paths:
               $ref: '#/components/headers/ClearedRefreshCookie'
         '400':
           description: INVALID_JSON
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
           content:
             application/json:
               schema:
@@ -524,6 +706,8 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/RateLimitExceeded'
         '503':
@@ -569,7 +753,8 @@ paths:
 
         La cuenta debe estar activa y tener el correo verificado.
 
-        No es un endpoint de consulta de perfiles públicos.
+        Enviar Authorization: Bearer <accessToken>. La cookie de renovación por sí sola
+        no autentica esta solicitud. Los datos devueltos son privados.
       security:
         - bearerAuth: []
       responses:
@@ -626,6 +811,7 @@ components:
   headers:
     NoStore:
       description: Evita almacenar la respuesta en caché
+      required: true
       schema:
         type: string
         const: no-store
@@ -666,6 +852,19 @@ components:
       schema:
         type: string
 
+  requestBodies:
+    EmailRequest:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [email]
+            properties:
+              email:
+                $ref: '#/components/schemas/Email'
+
   schemas:
     HealthResponse:
       type: object
@@ -678,6 +877,24 @@ components:
           type: string
           const: studelyx-backend
 
+    Email:
+      type: string
+      format: email
+      maxLength: 254
+      description: Se recorta y normaliza a minúsculas.
+      example: estudiante@example.com
+
+    NewPassword:
+      type: string
+      format: password
+      writeOnly: true
+      minLength: 8
+      maxLength: 72
+      description: |
+        Mínimo de 8 puntos de código Unicode y máximo de 72 bytes UTF-8.
+        El frontend debe comprobar los bytes UTF-8 además de la longitud en caracteres.
+        No se recortan espacios ni se normaliza o transforma la contraseña.
+
     RegisterRequest:
       type: object
       additionalProperties: false
@@ -688,30 +905,19 @@ components:
         - countryCode
       properties:
         email:
-          type: string
-          format: email
-          maxLength: 254
-          description: Se recorta y normaliza a minúsculas.
-          example: estudiante@example.com
+          $ref: '#/components/schemas/Email'
         password:
-          type: string
-          format: password
-          writeOnly: true
-          minLength: 12
-          maxLength: 72
-          description: |
-            Máximo de 72 bytes UTF-8.
-            No se eliminan espacios automáticamente.
+          $ref: '#/components/schemas/NewPassword'
         phoneNumber:
           type: string
           pattern: '^\+[1-9][0-9]{7,14}$'
-          description: Formato telefónico internacional.
+          description: Formato internacional con 8 a 15 dígitos. Se recortan espacios exteriores.
           example: '+51912345678'
         countryCode:
           type: string
           pattern: '^[A-Za-z]{2}$'
           description: |
-            Dos letras, normalizadas a mayúsculas.
+            Se recortan los espacios exteriores y se normalizan las dos letras a mayúsculas.
 
             Debe corresponder a un código de país
             oficialmente asignado en ISO 3166-1 alfa-2.
@@ -720,16 +926,18 @@ components:
           type: string
           minLength: 1
           maxLength: 100
+          description: Se recortan espacios exteriores antes de validar la longitud.
         lastName:
           type: string
           minLength: 1
           maxLength: 100
+          description: Se recortan espacios exteriores antes de validar la longitud.
         nickname:
           type: string
           minLength: 3
           maxLength: 30
           pattern: '^[A-Za-z0-9_]+$'
-          description: Se normaliza a minúsculas.
+          description: Se recorta y normaliza a minúsculas.
 
     LoginRequest:
       type: object
@@ -737,17 +945,16 @@ components:
       required: [email, password]
       properties:
         email:
-          type: string
-          format: email
-          maxLength: 254
-          description: Se recorta y normaliza a minúsculas.
+          $ref: '#/components/schemas/Email'
         password:
           type: string
           format: password
           writeOnly: true
           minLength: 1
           maxLength: 72
-          description: Máximo de 72 bytes UTF-8.
+          description: |
+            Admite contraseñas históricas desde 1 carácter hasta 72 bytes UTF-8.
+            No se recortan espacios ni se normaliza o transforma la contraseña.
 
     VerifyEmailRequest:
       type: object
@@ -761,6 +968,50 @@ components:
           maxLength: 64
           pattern: '^[a-f0-9]{64}$'
           description: Token recibido por correo electrónico.
+
+    ResetPasswordRequest:
+      type: object
+      additionalProperties: false
+      required: [token, newPassword]
+      properties:
+        token:
+          type: string
+          writeOnly: true
+          minLength: 64
+          maxLength: 64
+          pattern: '^[a-f0-9]{64}$'
+          description: |
+            Token de recuperación recibido por correo. El servicio comprueba el formato
+            del texto y devuelve INVALID_PASSWORD_RESET_TOKEN si es incorrecto.
+        newPassword:
+          $ref: '#/components/schemas/NewPassword'
+
+    EmailRequestAccepted:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [message]
+          properties:
+            message:
+              type: string
+              description: Mensaje genérico independiente de la elegibilidad y del envío.
+
+    ResetPasswordResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [passwordReset, message]
+          properties:
+            passwordReset:
+              type: boolean
+              const: true
+            message:
+              type: string
+              example: Tu contraseña fue restablecida correctamente. Inicia sesión nuevamente.
 
     UserSelf:
       type: object
@@ -857,12 +1108,9 @@ components:
             emailVerificationSent:
               type: boolean
               description: |
-                En la implementación actual indica que
-                el servicio de verificación finalizó sin
-                lanzar un error.
-
-                No garantiza que el correo haya sido
-                enviado ni entregado al destinatario.
+                true indica que el servicio confirmó el envío a través de SES.
+                No garantiza la entrega al destinatario. false indica que no se emitió
+                el enlace o no se pudo confirmar el envío. La cuenta ya está creada.
             message:
               type: string
 
@@ -934,6 +1182,7 @@ components:
       required: [field, message]
       properties:
         field:
+          description: Ruta del campo o cadena vacía para errores del objeto completo.
           type: string
         message:
           type: string
@@ -952,6 +1201,7 @@ components:
             message:
               type: string
             details:
+              description: Detalles de validación de campos o del formulario para VALIDATION_ERROR.
               type: array
               items:
                 $ref: '#/components/schemas/ValidationDetail'
@@ -959,6 +1209,9 @@ components:
   responses:
     BadRequest:
       description: VALIDATION_ERROR o INVALID_JSON
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
       content:
         application/json:
           schema:
@@ -966,6 +1219,9 @@ components:
 
     Unauthorized:
       description: UNAUTHORIZED
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
       content:
         application/json:
           schema:
@@ -973,13 +1229,46 @@ components:
 
     Forbidden:
       description: ACCOUNT_DISABLED o EMAIL_NOT_VERIFIED
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
 
     PayloadTooLarge:
-      description: PAYLOAD_TOO_LARGE
+      description: PAYLOAD_TOO_LARGE cuando el cuerpo JSON supera 10 KB.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    UnsupportedMediaType:
+      description: |
+        UNSUPPORTED_MEDIA_TYPE si el analizador JSON no admite el charset o la
+        codificación del contenido, o si una operación que requiere JSON recibe
+        un cuerpo sin Content-Type application/json.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: UNSUPPORTED_MEDIA_TYPE
+              message: El tipo de contenido o la codificación de la solicitud no son compatibles.
+
+    RateLimitUnavailable:
+      description: SERVICE_UNAVAILABLE cuando no se puede aplicar el límite de solicitudes.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
       content:
         application/json:
           schema:
@@ -1011,6 +1300,9 @@ components:
 
     AuthUnavailable:
       description: AUTH_UNAVAILABLE
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
       content:
         application/json:
           schema:
@@ -1018,6 +1310,9 @@ components:
 
     InternalError:
       description: INTERNAL_SERVER_ERROR
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
       content:
         application/json:
           schema:

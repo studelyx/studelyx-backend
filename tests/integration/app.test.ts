@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   loginUser: vi.fn(),
   verifyEmail: vi.fn(),
   requestPasswordReset: vi.fn(),
+  resetPassword: vi.fn(),
   refreshAuthSession: vi.fn(),
   requireAuthSession: vi.fn(),
   revokeAuthSession: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock('../../src/modules/auth/auth.email-verification.js', () => ({
 
 vi.mock('../../src/modules/auth/auth.password-reset.js', () => ({
   requestPasswordReset: mocks.requestPasswordReset,
+  resetPassword: mocks.resetPassword,
 }));
 
 vi.mock('../../src/modules/auth/auth.session.js', () => ({
@@ -97,6 +99,7 @@ describe('Studelyx Backend API', () => {
 
     mocks.verifyEmail.mockResolvedValue(undefined);
     mocks.requestPasswordReset.mockResolvedValue(undefined);
+    mocks.resetPassword.mockResolvedValue(undefined);
 
     mocks.refreshAuthSession.mockResolvedValue({
       accessToken: 'nuevo-access-token',
@@ -580,6 +583,396 @@ describe('Studelyx Backend API', () => {
       expect(response.headers['set-cookie']).toBeUndefined();
 
       expect(mocks.requestPasswordReset).toHaveBeenCalledExactlyOnceWith(validLoginInput.email);
+    });
+  });
+
+  describe('POST /api/auth/reset-password', () => {
+    const path = '/api/auth/reset-password';
+
+    const validInput = {
+      token: 'c'.repeat(64),
+      newPassword: 'NuevaClave2026!',
+    };
+
+    const successResponse = {
+      data: {
+        passwordReset: true,
+        message: 'Tu contraseña fue restablecida correctamente. Inicia sesión nuevamente.',
+      },
+    };
+
+    const invalidTokenResponse = {
+      error: {
+        code: 'INVALID_PASSWORD_RESET_TOKEN',
+        message: 'El enlace de recuperación no es válido, ya fue utilizado o ha vencido.',
+      },
+    };
+
+    it('restablece la contraseña sin requerir una sesión ni entregar credenciales', async () => {
+      const response = await request(app)
+        .post(path)
+        .set('X-Forwarded-For', '192.0.2.100')
+        .send(validInput);
+
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual(successResponse);
+
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(response.headers['retry-after']).toBeUndefined();
+
+      expect(response.body.data).not.toHaveProperty('accessToken');
+      expect(response.body.data).not.toHaveProperty('refreshToken');
+      expect(response.body.data).not.toHaveProperty('user');
+
+      expect(response.text).not.toContain(validInput.token);
+      expect(response.text).not.toContain(validInput.newPassword);
+
+      expect(mocks.consumeAuthRateLimit).toHaveBeenCalledExactlyOnceWith('resetPasswordIp', [
+        expect.any(String),
+      ]);
+
+      const clientIp = mocks.consumeAuthRateLimit.mock.calls[0]?.[1]?.[0];
+
+      expect(clientIp).not.toBe('192.0.2.100');
+
+      expect(mocks.resetPassword).toHaveBeenCalledExactlyOnceWith(
+        validInput.token,
+        validInput.newPassword,
+      );
+
+      expect(mocks.consumeAuthRateLimit.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.resetPassword.mock.invocationCallOrder[0],
+      );
+
+      expect(mocks.requestPasswordReset).not.toHaveBeenCalled();
+      expect(mocks.loginUser).not.toHaveBeenCalled();
+      expect(mocks.requireAuthSession).not.toHaveBeenCalled();
+      expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSessionByRefreshToken).not.toHaveBeenCalled();
+    });
+
+    it('permite el restablecimiento sin depender de la configuración JWT', async () => {
+      vi.stubEnv('JWT_ACCESS_SECRET', 'incorrecto');
+
+      const response = await request(app).post(path).set('Origin', frontendOrigin).send(validInput);
+
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual(successResponse);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+
+      expect(mocks.resetPassword).toHaveBeenCalledExactlyOnceWith(
+        validInput.token,
+        validInput.newPassword,
+      );
+
+      expect(mocks.requireAuthSession).not.toHaveBeenCalled();
+      expect(mocks.loginUser).not.toHaveBeenCalled();
+    });
+
+    it('ignora las credenciales existentes sin establecer ni eliminar cookies', async () => {
+      const response = await request(app)
+        .post(path)
+        .set('Origin', frontendOrigin)
+        .set('Authorization', `Bearer ${signAccessToken(-1)}`)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`)
+        .send(validInput);
+
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual(successResponse);
+
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(response.headers['cache-control']).toBe('no-store');
+
+      expect(mocks.resetPassword).toHaveBeenCalledExactlyOnceWith(
+        validInput.token,
+        validInput.newPassword,
+      );
+
+      expect(mocks.requireAuthSession).not.toHaveBeenCalled();
+      expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSession).not.toHaveBeenCalled();
+      expect(mocks.revokeAuthSessionByRefreshToken).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['8 caracteres', 'Abcd123!'],
+      ['8 puntos de código Unicode', '😀'.repeat(8)],
+      ['72 bytes UTF-8', 'á'.repeat(36)],
+      ['espacios iniciales y finales', ' Abc123 '],
+      ['Unicode sin normalizar', 'Cafe\u0301Abcd'],
+    ] as const)(
+      'entrega al servicio la contraseña original con %s',
+      async (_scenario, newPassword) => {
+        const response = await request(app).post(path).send({
+          token: validInput.token,
+          newPassword,
+        });
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual(successResponse);
+
+        expect(response.headers['cache-control']).toBe('no-store');
+        expect(response.headers['set-cookie']).toBeUndefined();
+
+        expect(mocks.resetPassword).toHaveBeenCalledExactlyOnceWith(validInput.token, newPassword);
+
+        expect(response.text).not.toContain(newPassword);
+      },
+    );
+
+    it.each([
+      ['cuerpo vacío', {}],
+      ['token ausente', { newPassword: validInput.newPassword }],
+      ['token nulo', { ...validInput, token: null }],
+      ['token numérico', { ...validInput, token: 123 }],
+      ['token como objeto', { ...validInput, token: {} }],
+      ['contraseña ausente', { token: validInput.token }],
+      ['contraseña nula', { ...validInput, newPassword: null }],
+      ['contraseña numérica', { ...validInput, newPassword: 123 }],
+      ['contraseña vacía', { ...validInput, newPassword: '' }],
+      ['contraseña corta', { ...validInput, newPassword: 'a'.repeat(7) }],
+      ['contraseña Unicode corta', { ...validInput, newPassword: '😀'.repeat(7) }],
+      ['contraseña de 73 bytes', { ...validInput, newPassword: `${'á'.repeat(36)}a` }],
+      ['identificador adicional', { ...validInput, userId: 'otro-usuario' }],
+      ['correo adicional', { ...validInput, email: validLoginInput.email }],
+    ] as const)('responde VALIDATION_ERROR ante %s', async (_scenario, input) => {
+      const response = await request(app).post(path).send(input);
+
+      expect(response.status).toBe(400);
+      expect(response.body.error.code).toBe('VALIDATION_ERROR');
+      expect(response.body.error.message).toBe('Revisa los datos enviados.');
+      expect(response.body.error.details).toEqual(expect.any(Array));
+
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(response.headers['retry-after']).toBeUndefined();
+
+      expect(response.text).not.toContain(validInput.token);
+      expect(response.text).not.toContain(validInput.newPassword);
+
+      expect(mocks.consumeAuthRateLimit).toHaveBeenCalledExactlyOnceWith('resetPasswordIp', [
+        expect.any(String),
+      ]);
+
+      expect(mocks.resetPassword).not.toHaveBeenCalled();
+      expect(mocks.requestPasswordReset).not.toHaveBeenCalled();
+      expect(mocks.loginUser).not.toHaveBeenCalled();
+    });
+
+    it('identifica newPassword como el campo inválido sin exponer su valor', async () => {
+      const invalidPassword = 'Abc123!';
+
+      const response = await request(app).post(path).send({
+        token: validInput.token,
+        newPassword: invalidPassword,
+      });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error.code).toBe('VALIDATION_ERROR');
+
+      expect(response.body.error.details).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            field: 'newPassword',
+          }),
+        ]),
+      );
+
+      expect(response.text).not.toContain(invalidPassword);
+      expect(response.text).not.toContain(validInput.token);
+      expect(mocks.resetPassword).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['vacío', ''],
+      ['demasiado corto', 'a'.repeat(63)],
+      ['demasiado largo', 'a'.repeat(65)],
+      ['no hexadecimal', 'g'.repeat(64)],
+      ['en mayúsculas', 'A'.repeat(64)],
+      ['con espacios', ` ${validInput.token} `],
+    ] as const)(
+      'delega el token textual %s y conserva el error uniforme del servicio',
+      async (_scenario, token) => {
+        mocks.resetPassword.mockRejectedValueOnce(
+          new AuthError(400, invalidTokenResponse.error.code, invalidTokenResponse.error.message),
+        );
+
+        const response = await request(app).post(path).send({
+          token,
+          newPassword: validInput.newPassword,
+        });
+
+        expect(response.status).toBe(400);
+        expect(response.body).toEqual(invalidTokenResponse);
+
+        expect(response.headers['cache-control']).toBe('no-store');
+        expect(response.headers['set-cookie']).toBeUndefined();
+        expect(response.headers['retry-after']).toBeUndefined();
+
+        expect(mocks.consumeAuthRateLimit).toHaveBeenCalledExactlyOnceWith('resetPasswordIp', [
+          expect.any(String),
+        ]);
+
+        expect(mocks.resetPassword).toHaveBeenCalledExactlyOnceWith(token, validInput.newPassword);
+
+        expect(response.text).not.toContain(validInput.newPassword);
+
+        if (token.length > 0) {
+          expect(response.text).not.toContain(token);
+        }
+      },
+    );
+
+    it('conserva el error de un enlace válido en formato pero inutilizable', async () => {
+      mocks.resetPassword.mockRejectedValueOnce(
+        new AuthError(400, invalidTokenResponse.error.code, invalidTokenResponse.error.message),
+      );
+
+      const response = await request(app)
+        .post(path)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`)
+        .send(validInput);
+
+      expect(response.status).toBe(400);
+      expect(response.body).toEqual(invalidTokenResponse);
+      expect(response.body.error).not.toHaveProperty('details');
+
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+
+      expect(response.text).not.toContain(validInput.token);
+      expect(response.text).not.toContain(validInput.newPassword);
+
+      expect(mocks.resetPassword).toHaveBeenCalledExactlyOnceWith(
+        validInput.token,
+        validInput.newPassword,
+      );
+
+      expect(mocks.loginUser).not.toHaveBeenCalled();
+      expect(mocks.requireAuthSession).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['válido', validInput],
+      ['inválido', {}],
+    ] as const)(
+      'aplica el límite por IP antes de validar un cuerpo %s',
+      async (_scenario, input) => {
+        mocks.consumeAuthRateLimit.mockResolvedValueOnce({
+          allowed: false,
+          retryAfterSeconds: 240,
+        });
+
+        const response = await request(app)
+          .post(path)
+          .set('Origin', frontendOrigin)
+          .set('Cookie', `studelyx_refresh=${validRefreshToken}`)
+          .send(input);
+
+        expect(response.status).toBe(429);
+        expect(response.body.error).toEqual({
+          code: 'RATE_LIMIT_EXCEEDED',
+          message: 'Demasiadas solicitudes. Inténtalo nuevamente más tarde.',
+        });
+
+        expect(response.headers['retry-after']).toBe('240');
+        expect(response.headers['access-control-expose-headers']).toBe('Retry-After');
+        expect(response.headers['cache-control']).toBe('no-store');
+        expect(response.headers['set-cookie']).toBeUndefined();
+
+        expect(mocks.consumeAuthRateLimit).toHaveBeenCalledExactlyOnceWith('resetPasswordIp', [
+          expect.any(String),
+        ]);
+
+        expect(mocks.resetPassword).not.toHaveBeenCalled();
+        expect(mocks.requestPasswordReset).not.toHaveBeenCalled();
+        expect(mocks.loginUser).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['válido', validInput],
+      ['inválido', {}],
+    ] as const)(
+      'responde 503 antes de validar un cuerpo %s si falla el limitador',
+      async (_scenario, input) => {
+        mocks.consumeAuthRateLimit.mockRejectedValueOnce(
+          new AuthError(
+            503,
+            'SERVICE_UNAVAILABLE',
+            'El servicio de autenticación no está disponible temporalmente.',
+          ),
+        );
+
+        const response = await request(app)
+          .post(path)
+          .set('Cookie', `studelyx_refresh=${validRefreshToken}`)
+          .send(input);
+
+        expect(response.status).toBe(503);
+        expect(response.body.error).toEqual({
+          code: 'SERVICE_UNAVAILABLE',
+          message: 'El servicio de autenticación no está disponible temporalmente.',
+        });
+
+        expect(response.headers['cache-control']).toBe('no-store');
+        expect(response.headers['retry-after']).toBeUndefined();
+        expect(response.headers['set-cookie']).toBeUndefined();
+
+        expect(mocks.consumeAuthRateLimit).toHaveBeenCalledExactlyOnceWith('resetPasswordIp', [
+          expect.any(String),
+        ]);
+
+        expect(mocks.resetPassword).not.toHaveBeenCalled();
+        expect(mocks.loginUser).not.toHaveBeenCalled();
+      },
+    );
+
+    it('maneja un fallo interno sin exponer contraseñas, tokens ni detalles internos', async () => {
+      const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const internalDetail = 'Detalle interno simulado de PostgreSQL';
+
+      mocks.resetPassword.mockRejectedValueOnce(
+        new Error(`${internalDetail} ${validInput.token} ${validInput.newPassword}`),
+      );
+
+      const response = await request(app)
+        .post(path)
+        .set('Cookie', `studelyx_refresh=${validRefreshToken}`)
+        .send(validInput);
+
+      expect(response.status).toBe(500);
+      expect(response.body.error).toEqual({
+        code: 'INTERNAL_SERVER_ERROR',
+        message: 'Ocurrió un problema interno. Inténtalo nuevamente.',
+      });
+
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expect(response.headers['retry-after']).toBeUndefined();
+
+      expect(response.text).not.toContain(internalDetail);
+      expect(response.text).not.toContain(validInput.token);
+      expect(response.text).not.toContain(validInput.newPassword);
+
+      const logs = JSON.stringify(errorLog.mock.calls);
+
+      expect(logs).not.toContain(internalDetail);
+      expect(logs).not.toContain(validInput.token);
+      expect(logs).not.toContain(validInput.newPassword);
+
+      expect(mocks.resetPassword).toHaveBeenCalledExactlyOnceWith(
+        validInput.token,
+        validInput.newPassword,
+      );
+
+      expect(mocks.loginUser).not.toHaveBeenCalled();
+      expect(mocks.refreshAuthSession).not.toHaveBeenCalled();
+      expect(mocks.requireAuthSession).not.toHaveBeenCalled();
     });
   });
 

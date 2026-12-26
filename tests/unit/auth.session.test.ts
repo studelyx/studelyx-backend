@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   findSession: vi.fn(),
   revokeSession: vi.fn(),
   revokeSessionInTransaction: vi.fn(),
+  lockUser: vi.fn(),
   lockSession: vi.fn(),
   findRefreshToken: vi.fn(),
   consumeRefreshToken: vi.fn(),
@@ -38,6 +39,15 @@ const accessTokens = {
 };
 
 const originalRefreshToken = 'a'.repeat(64);
+const validatedPasswordHash = 'hash-validado-de-prueba';
+
+function validLoginUser() {
+  return {
+    passwordHash: validatedPasswordHash,
+    isActive: true,
+    emailVerifiedAt: new Date('2026-12-20T12:00:00Z'),
+  };
+}
 
 function validSession() {
   return {
@@ -76,7 +86,19 @@ describe('Sesiones de autenticación', () => {
     vi.setSystemTime(new Date('2026-12-21T12:00:00Z'));
 
     const transaction = {
-      $queryRaw: mocks.lockSession,
+      $queryRaw: (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const sql = strings.join(' ');
+
+        if (sql.includes('FROM "public"."User"')) {
+          return mocks.lockUser(strings, ...values);
+        }
+
+        if (sql.includes('FROM "public"."AuthSession"')) {
+          return mocks.lockSession(strings, ...values);
+        }
+
+        throw new Error('Consulta SQL inesperada en la prueba de sesiones.');
+      },
 
       authSession: {
         create: mocks.createSession,
@@ -112,6 +134,8 @@ describe('Sesiones de autenticación', () => {
       count: 1,
     });
 
+    mocks.lockUser.mockResolvedValue([validLoginUser()]);
+
     mocks.lockSession.mockResolvedValue([
       {
         id: 'session-1',
@@ -140,9 +164,16 @@ describe('Sesiones de autenticación', () => {
   });
 
   it('crea una sesión guardando solo el hash del refresh token', async () => {
-    const result = await createAuthSession('user-1', accessTokens);
+    const result = await createAuthSession('user-1', validatedPasswordHash, accessTokens);
 
     expect(mocks.transaction).toHaveBeenCalledTimes(1);
+
+    expect(mocks.transaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolationLevel: 'ReadCommitted',
+    });
+
+    expect(mocks.lockUser).toHaveBeenCalledTimes(1);
+    expect(mocks.lockSession).not.toHaveBeenCalled();
 
     expect(mocks.createSession).toHaveBeenCalledWith({
       data: {
@@ -161,13 +192,222 @@ describe('Sesiones de autenticación', () => {
       },
     });
 
-    expect(accessTokens.issue).toHaveBeenCalledWith('user-1', 'session-1');
+    expect(accessTokens.issue).toHaveBeenCalledExactlyOnceWith('user-1', 'session-1');
 
     const savedData = mocks.createSession.mock.calls[0]?.[0];
 
     expect(JSON.stringify(savedData)).not.toContain(result.refreshToken);
+    expect(JSON.stringify(savedData)).not.toContain(validatedPasswordHash);
 
     expect(result.accessToken).toBe('jwt-de-prueba');
+    expect(result.expiresIn).toBe(900);
+    expect(result.tokenType).toBe('Bearer');
+    expect(result.refreshExpiresAt).toEqual(new Date('2026-12-28T12:00:00Z'));
+
+    expect(result).not.toHaveProperty('passwordHash');
+    expect(JSON.stringify(result)).not.toContain(validatedPasswordHash);
+
+    expect(mocks.transactionCompleted).toHaveBeenCalledTimes(1);
+  });
+
+  describe('Coordinación entre login y creación de sesiones', () => {
+    it('bloquea el usuario antes de crear la sesión y emitir el JWT', async () => {
+      await createAuthSession('user-1', validatedPasswordHash, accessTokens);
+
+      expect(mocks.lockUser).toHaveBeenCalledTimes(1);
+      expect(mocks.lockSession).not.toHaveBeenCalled();
+
+      const lockCall = mocks.lockUser.mock.calls[0];
+      const sql = lockCall[0].join(' ');
+
+      expect(sql).toContain('FROM "public"."User"');
+      expect(sql).toContain('"passwordHash"');
+      expect(sql).toContain('"isActive"');
+      expect(sql).toContain('"emailVerifiedAt"');
+      expect(sql).toContain('WHERE "id" =');
+      expect(sql).toContain('FOR UPDATE');
+
+      expect(lockCall.slice(1)).toEqual(['user-1']);
+      expect(sql).not.toContain(validatedPasswordHash);
+
+      const userLock = mocks.lockUser.mock.invocationCallOrder[0];
+      const sessionCreation = mocks.createSession.mock.invocationCallOrder[0];
+      const tokenIssuance = accessTokens.issue.mock.invocationCallOrder[0];
+      const transactionCompletion = mocks.transactionCompleted.mock.invocationCallOrder[0];
+
+      expect(userLock).toBeLessThan(sessionCreation);
+      expect(sessionCreation).toBeLessThan(tokenIssuance);
+      expect(tokenIssuance).toBeLessThan(transactionCompletion);
+    });
+
+    it('rechaza la creación si el usuario desapareció antes de adquirir el bloqueo', async () => {
+      mocks.lockUser.mockResolvedValue([]);
+
+      await expect(
+        createAuthSession('user-1', validatedPasswordHash, accessTokens),
+      ).rejects.toMatchObject({
+        status: 401,
+        code: 'INVALID_CREDENTIALS',
+        message: 'El correo o la contraseña no son correctos.',
+      });
+
+      expect(mocks.lockUser).toHaveBeenCalledTimes(1);
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(accessTokens.issue).not.toHaveBeenCalled();
+      expect(mocks.transactionCompleted).not.toHaveBeenCalled();
+    });
+
+    it('rechaza credenciales obsoletas si cambió el hash de la contraseña', async () => {
+      mocks.lockUser.mockResolvedValue([
+        {
+          ...validLoginUser(),
+          passwordHash: 'hash-posterior-al-cambio',
+        },
+      ]);
+
+      await expect(
+        createAuthSession('user-1', validatedPasswordHash, accessTokens),
+      ).rejects.toMatchObject({
+        status: 401,
+        code: 'INVALID_CREDENTIALS',
+        message: 'El correo o la contraseña no son correctos.',
+      });
+
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(accessTokens.issue).not.toHaveBeenCalled();
+      expect(mocks.transactionCompleted).not.toHaveBeenCalled();
+    });
+
+    it.each([null, ''])(
+      'rechaza la creación cuando la cuenta ya no tiene una contraseña local válida: %s',
+      async (passwordHash) => {
+        mocks.lockUser.mockResolvedValue([
+          {
+            ...validLoginUser(),
+            passwordHash,
+          },
+        ]);
+
+        await expect(
+          createAuthSession('user-1', validatedPasswordHash, accessTokens),
+        ).rejects.toMatchObject({
+          status: 401,
+          code: 'INVALID_CREDENTIALS',
+        });
+
+        expect(mocks.createSession).not.toHaveBeenCalled();
+        expect(accessTokens.issue).not.toHaveBeenCalled();
+        expect(mocks.transactionCompleted).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rechaza la creación si la cuenta fue desactivada durante el login', async () => {
+      mocks.lockUser.mockResolvedValue([
+        {
+          ...validLoginUser(),
+          isActive: false,
+        },
+      ]);
+
+      await expect(
+        createAuthSession('user-1', validatedPasswordHash, accessTokens),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: 'ACCOUNT_DISABLED',
+      });
+
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(accessTokens.issue).not.toHaveBeenCalled();
+      expect(mocks.transactionCompleted).not.toHaveBeenCalled();
+    });
+
+    it('rechaza la creación si la cuenta perdió la verificación del correo', async () => {
+      mocks.lockUser.mockResolvedValue([
+        {
+          ...validLoginUser(),
+          emailVerifiedAt: null,
+        },
+      ]);
+
+      await expect(
+        createAuthSession('user-1', validatedPasswordHash, accessTokens),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: 'EMAIL_NOT_VERIFIED',
+      });
+
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(accessTokens.issue).not.toHaveBeenCalled();
+      expect(mocks.transactionCompleted).not.toHaveBeenCalled();
+    });
+
+    it('prioriza las credenciales obsoletas sobre el estado actual de la cuenta', async () => {
+      mocks.lockUser.mockResolvedValue([
+        {
+          ...validLoginUser(),
+          passwordHash: 'hash-posterior-al-cambio',
+          isActive: false,
+          emailVerifiedAt: null,
+        },
+      ]);
+
+      await expect(
+        createAuthSession('user-1', validatedPasswordHash, accessTokens),
+      ).rejects.toMatchObject({
+        status: 401,
+        code: 'INVALID_CREDENTIALS',
+      });
+
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(accessTokens.issue).not.toHaveBeenCalled();
+      expect(mocks.transactionCompleted).not.toHaveBeenCalled();
+    });
+
+    it('propaga el fallo de bloqueo sin crear una sesión', async () => {
+      const error = new Error('Error simulado al bloquear el usuario');
+
+      mocks.lockUser.mockRejectedValue(error);
+
+      await expect(createAuthSession('user-1', validatedPasswordHash, accessTokens)).rejects.toBe(
+        error,
+      );
+
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(accessTokens.issue).not.toHaveBeenCalled();
+      expect(mocks.transactionCompleted).not.toHaveBeenCalled();
+    });
+
+    it('no completa la transacción si falla la persistencia de la sesión', async () => {
+      const error = new Error('Error simulado al crear la sesión');
+
+      mocks.createSession.mockRejectedValue(error);
+
+      await expect(createAuthSession('user-1', validatedPasswordHash, accessTokens)).rejects.toBe(
+        error,
+      );
+
+      expect(mocks.lockUser).toHaveBeenCalledTimes(1);
+      expect(mocks.createSession).toHaveBeenCalledTimes(1);
+      expect(accessTokens.issue).not.toHaveBeenCalled();
+      expect(mocks.transactionCompleted).not.toHaveBeenCalled();
+    });
+
+    it('no completa la creación de sesión si falla la emisión del JWT', async () => {
+      const error = new Error('Error simulado al emitir el JWT');
+
+      accessTokens.issue.mockImplementation(() => {
+        throw error;
+      });
+
+      await expect(createAuthSession('user-1', validatedPasswordHash, accessTokens)).rejects.toBe(
+        error,
+      );
+
+      expect(mocks.lockUser).toHaveBeenCalledTimes(1);
+      expect(mocks.createSession).toHaveBeenCalledTimes(1);
+      expect(accessTokens.issue).toHaveBeenCalledTimes(1);
+      expect(mocks.transactionCompleted).not.toHaveBeenCalled();
+    });
   });
 
   it('rechaza una sesión inexistente o de otro usuario', async () => {
@@ -286,6 +526,7 @@ describe('Sesiones de autenticación', () => {
       });
 
       expect(mocks.lockSession).toHaveBeenCalledTimes(1);
+      expect(mocks.lockUser).not.toHaveBeenCalled();
 
       const lockCall = mocks.lockSession.mock.calls[0];
 

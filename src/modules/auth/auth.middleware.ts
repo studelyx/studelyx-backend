@@ -6,7 +6,12 @@ import { consumeAuthRateLimit, type AuthRateLimitPolicy } from './auth.rate-limi
 import { requireAuthSession } from './auth.session.js';
 
 type IpRateLimitPolicy =
-  'loginIp' | 'registerIp' | 'verifyEmailIp' | 'resendVerificationIp' | 'forgotPasswordIp';
+  | 'loginIp'
+  | 'registerIp'
+  | 'verifyEmailIp'
+  | 'resendVerificationIp'
+  | 'forgotPasswordIp'
+  | 'resetPasswordIp';
 
 export function getAuthClientIp(req: Request): string {
   const clientIp = resolveClientIp(req);

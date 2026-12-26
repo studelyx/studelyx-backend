@@ -22,8 +22,8 @@ const startServer = async (): Promise<void> => {
         resolve();
       });
     });
-  } catch (error) {
-    console.error('No fue posible iniciar Studelyx:', error);
+  } catch {
+    console.error('No fue posible iniciar Studelyx.');
 
     await disconnectDatabase().catch(() => {
       console.error('No se pudo cerrar la conexión con PostgreSQL.');
@@ -57,8 +57,8 @@ const shutdown = async (signal: string): Promise<void> => {
     await disconnectDatabase();
 
     console.log('Studelyx se cerró correctamente.');
-  } catch (error) {
-    console.error('Error durante el cierre del servidor:', error);
+  } catch {
+    console.error('Error durante el cierre del servidor.');
     process.exitCode = 1;
   }
 };
