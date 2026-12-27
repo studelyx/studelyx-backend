@@ -57,7 +57,7 @@ export async function createAuthSession(
   return prisma.$transaction(
     async (transaction) => {
       // Coordinamos la creación de sesiones con los cambios de contraseña.
-      // La comparación bcrypt ya se realizó antes de adquirir este bloqueo.
+      // La comparación con Argon2id ya se realizó antes de adquirir este bloqueo.
       const [lockedUser] = await transaction.$queryRaw<LockedLoginUser[]>`
         SELECT "passwordHash", "isActive", "emailVerifiedAt"
         FROM "public"."User"

@@ -172,6 +172,17 @@ describe('Studelyx Backend API', () => {
   });
 
   describe('Validación de solicitudes de autenticación', () => {
+    it('rechaza 14 puntos de código antes de consultar credenciales', async () => {
+      const password = '😀'.repeat(14);
+      const response = await request(app)
+        .post('/api/auth/login')
+        .send({ ...validLoginInput, password });
+      expect(response.status).toBe(400);
+      expect(response.body.error.code).toBe('VALIDATION_ERROR');
+      expect(response.text).not.toContain(password);
+      expect(mocks.loginUser).not.toHaveBeenCalled();
+    });
+
     it('debe responder HTTP 400 cuando los datos del login son inválidos', async () => {
       const response = await request(app).post('/api/auth/login').send({
         email: 'estudiante@example.com',
@@ -698,13 +709,13 @@ describe('Studelyx Backend API', () => {
     });
 
     it.each([
-      ['8 caracteres', 'Abcd123!'],
-      ['8 puntos de código Unicode', '😀'.repeat(8)],
+      ['15 caracteres', 'NuevaClave2026!'],
+      ['128 puntos de código Unicode', '😀'.repeat(128)],
       ['72 bytes UTF-8', 'á'.repeat(36)],
-      ['espacios iniciales y finales', ' Abc123 '],
-      ['Unicode sin normalizar', 'Cafe\u0301Abcd'],
+      ['espacios iniciales y finales', ' frase de prueba '],
+      ['Unicode sin normalizar', 'Cafe\u0301 en la terraza'],
     ] as const)(
-      'entrega al servicio la contraseña original con %s',
+      'entrega al servicio la contraseña en NFC con %s',
       async (_scenario, newPassword) => {
         const response = await request(app).post(path).send({
           token: validInput.token,
@@ -717,7 +728,10 @@ describe('Studelyx Backend API', () => {
         expect(response.headers['cache-control']).toBe('no-store');
         expect(response.headers['set-cookie']).toBeUndefined();
 
-        expect(mocks.resetPassword).toHaveBeenCalledExactlyOnceWith(validInput.token, newPassword);
+        expect(mocks.resetPassword).toHaveBeenCalledExactlyOnceWith(
+          validInput.token,
+          newPassword.normalize('NFC'),
+        );
 
         expect(response.text).not.toContain(newPassword);
       },
@@ -733,9 +747,9 @@ describe('Studelyx Backend API', () => {
       ['contraseña nula', { ...validInput, newPassword: null }],
       ['contraseña numérica', { ...validInput, newPassword: 123 }],
       ['contraseña vacía', { ...validInput, newPassword: '' }],
-      ['contraseña corta', { ...validInput, newPassword: 'a'.repeat(7) }],
-      ['contraseña Unicode corta', { ...validInput, newPassword: '😀'.repeat(7) }],
-      ['contraseña de 73 bytes', { ...validInput, newPassword: `${'á'.repeat(36)}a` }],
+      ['contraseña corta', { ...validInput, newPassword: 'a'.repeat(14) }],
+      ['contraseña Unicode corta', { ...validInput, newPassword: '😀'.repeat(14) }],
+      ['contraseña de 129 puntos', { ...validInput, newPassword: '😀'.repeat(129) }],
       ['identificador adicional', { ...validInput, userId: 'otro-usuario' }],
       ['correo adicional', { ...validInput, email: validLoginInput.email }],
     ] as const)('responde VALIDATION_ERROR ante %s', async (_scenario, input) => {

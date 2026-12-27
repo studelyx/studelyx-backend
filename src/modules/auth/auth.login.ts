@@ -1,8 +1,7 @@
-import { randomBytes } from 'node:crypto';
 import { prisma } from '../../config/database.js';
 import { AuthError } from './auth.errors.js';
 import type { createAccessTokenService } from './auth.jwt.js';
-import { hashPassword, verifyPassword } from './auth.password.js';
+import { createDummyPasswordHash, verifyPassword } from './auth.password.js';
 import { loginSchema } from './auth.schemas.js';
 import { createAuthSession } from './auth.session.js';
 
@@ -24,7 +23,10 @@ type AccessTokenIssuer = Pick<ReturnType<typeof createAccessTokenService>, 'issu
 let dummyPasswordHash: Promise<string> | undefined;
 
 function getDummyPasswordHash(): Promise<string> {
-  dummyPasswordHash ??= hashPassword(randomBytes(32).toString('hex'));
+  dummyPasswordHash ??= createDummyPasswordHash().catch((error: unknown) => {
+    dummyPasswordHash = undefined;
+    throw error;
+  });
 
   return dummyPasswordHash;
 }
@@ -63,7 +65,7 @@ export async function loginUser(input: unknown, accessTokens: AccessTokenIssuer)
   }
 
   // La sesión comprobará bajo bloqueo que la contraseña validada
-  // sigue siendo la vigente después de la comparación bcrypt.
+  // sigue siendo la vigente después de la comparación con Argon2id.
   const session = await createAuthSession(user.id, user.passwordHash, accessTokens);
 
   const { passwordHash: _passwordHash, isActive: _isActive, ...publicUser } = user;

@@ -888,12 +888,13 @@ components:
       type: string
       format: password
       writeOnly: true
-      minLength: 8
-      maxLength: 72
       description: |
-        Mínimo de 8 puntos de código Unicode y máximo de 72 bytes UTF-8.
-        El frontend debe comprobar los bytes UTF-8 además de la longitud en caracteres.
-        No se recortan espacios ni se normaliza o transforma la contraseña.
+        Unicode válido. Se requieren entre 15 y 128 puntos de código después de normalizar
+        a NFC. Se conservan los espacios y se distinguen mayúsculas y minúsculas.
+        No se exige una combinación de tipos de caracteres. Durante el registro y el
+        restablecimiento, una coincidencia completa con la lista local limitada produce
+        HTTP 400 VALIDATION_ERROR. SHA-256 se usa para consultar la lista y Argon2id
+        para proteger la contraseña almacenada.
 
     RegisterRequest:
       type: object
@@ -950,11 +951,10 @@ components:
           type: string
           format: password
           writeOnly: true
-          minLength: 1
-          maxLength: 72
           description: |
-            Admite contraseñas históricas desde 1 carácter hasta 72 bytes UTF-8.
-            No se recortan espacios ni se normaliza o transforma la contraseña.
+            Unicode válido. Se requieren entre 15 y 128 puntos de código después de normalizar
+            a NFC. Se conservan los espacios y se distinguen mayúsculas y minúsculas.
+            No se exige composición ni se consulta la lista de exclusión durante el login.
 
     VerifyEmailRequest:
       type: object

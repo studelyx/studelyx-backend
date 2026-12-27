@@ -503,6 +503,22 @@ describe('Mensajes seguros de validación', () => {
     expectNoBusinessCalls();
   });
 
+  it.each(['studelyxwallet1234', resetInput.newPassword + '\ud800'])(
+    'rechaza la contraseña de restablecimiento sin revelar datos (caso %#)',
+    async (newPassword) => {
+      const response = await request(app).post(resetPath).send({ token: validToken, newPassword });
+      expect(response.status).toBe(400);
+      expect(response.body.error.code).toBe('VALIDATION_ERROR');
+      expect(response.body.error.details).toContainEqual(
+        expect.objectContaining({ field: 'newPassword' }),
+      );
+      expect(response.text).not.toContain(validToken);
+      expect(response.text).not.toContain(JSON.stringify(newPassword).slice(1, -1));
+      expect(response.headers['set-cookie']).toBeUndefined();
+      expectNoBusinessCalls();
+    },
+  );
+
   it('conserva el mensaje personalizado de contraseña corta', async () => {
     const response = await request(app)
       .post(resetPath)
@@ -511,7 +527,7 @@ describe('Mensajes seguros de validación', () => {
     expect(response.status).toBe(400);
     expect(response.body.error.details).toContainEqual({
       field: 'newPassword',
-      message: 'La contraseña debe tener al menos 8 caracteres.',
+      message: 'La contraseña debe tener al menos 15 caracteres.',
     });
 
     expect(response.text).not.toContain('1234567');

@@ -1,5 +1,5 @@
-import { Buffer } from 'node:buffer';
 import { z } from 'zod';
+import { isBlockedPassword } from './auth.password-blocklist.js';
 
 // Códigos oficialmente asignados de ISO 3166-1 alfa-2.
 // Referencia: https://www.iso.org/iso-3166-country-codes.html
@@ -42,30 +42,24 @@ const emailSchema = z
   .max(254, 'El correo es demasiado largo.')
   .email('Escribe un correo electrónico válido.');
 
-// Política compartida para nuevas contraseñas.
-// Contamos puntos de código Unicode y respetamos el límite de bytes de bcrypt.
-export const passwordSchema = z
-  .string()
-  .refine(
-    (password) => Array.from(password).length >= 8,
-    'La contraseña debe tener al menos 8 caracteres.',
-  )
-  .max(72, 'La contraseña es demasiado larga.')
-  .refine(
-    (password) => Buffer.byteLength(password, 'utf8') <= 72,
-    'La contraseña no puede superar 72 bytes.',
-  );
-
-// En el login no exigimos un mínimo nuevo de longitud.
-// Comprobamos la contraseña contra la que ya tiene el usuario.
+// En modo Unicode, los pares válidos representan un solo punto de código.
 const loginPasswordSchema = z
   .string()
-  .min(1, 'Escribe tu contraseña.')
-  .max(72, 'La contraseña es demasiado larga.')
+  .refine((value) => !/[\uD800-\uDFFF]/u.test(value), 'La contraseña contiene Unicode no válido.')
+  .transform((value) => value.normalize('NFC'))
   .refine(
-    (password) => Buffer.byteLength(password, 'utf8') <= 72,
-    'La contraseña no puede superar 72 bytes.',
+    (value) => Array.from(value).length >= 15,
+    'La contraseña debe tener al menos 15 caracteres.',
+  )
+  .refine(
+    (value) => Array.from(value).length <= 128,
+    'La contraseña no puede superar 128 caracteres.',
   );
+
+// Una actualización de la lista no debe impedir el acceso a una cuenta existente.
+export const passwordSchema = loginPasswordSchema.pipe(
+  z.string().refine((value) => !isBlockedPassword(value), 'Elige una contraseña menos previsible.'),
+);
 
 const nameSchema = z
   .string()

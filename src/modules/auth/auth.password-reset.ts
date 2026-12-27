@@ -144,7 +144,7 @@ export async function resetPassword(token: unknown, newPassword: unknown): Promi
 
   const validatedPassword = passwordSchema.parse(newPassword);
 
-  // Descartamos solicitudes inválidas antes de realizar el cálculo bcrypt.
+  // Descartamos solicitudes inválidas antes de realizar el cálculo de Argon2id.
   // Esta consulta preliminar no autoriza por sí sola el cambio de contraseña.
   const candidate = await prisma.passwordResetToken.findUnique({
     where: {
@@ -175,7 +175,7 @@ export async function resetPassword(token: unknown, newPassword: unknown): Promi
     throw invalidPasswordResetToken();
   }
 
-  // bcrypt se ejecuta fuera de la transacción para evitar mantener
+  // Argon2id se ejecuta fuera de la transacción para evitar mantener
   // bloqueada la cuenta durante una operación costosa.
   const newPasswordHash = await hashPassword(validatedPassword);
 
@@ -195,7 +195,7 @@ export async function resetPassword(token: unknown, newPassword: unknown): Promi
       }
 
       // El token pudo vencer o ser consumido mientras calculábamos
-      // bcrypt o esperábamos adquirir el bloqueo del usuario.
+      // la huella o esperábamos adquirir el bloqueo del usuario.
       const now = new Date(Date.now());
 
       const consumed = await transaction.passwordResetToken.updateMany({

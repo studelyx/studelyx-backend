@@ -5,7 +5,7 @@ import { AuthError } from '../../src/modules/auth/auth.errors.js';
 
 const mocks = vi.hoisted(() => ({
   findUser: vi.fn(),
-  hashPassword: vi.fn(),
+  createDummyPasswordHash: vi.fn(),
   verifyPassword: vi.fn(),
   createAuthSession: vi.fn(),
 }));
@@ -19,7 +19,7 @@ vi.mock('../../src/config/database.js', () => ({
 }));
 
 vi.mock('../../src/modules/auth/auth.password.js', () => ({
-  hashPassword: mocks.hashPassword,
+  createDummyPasswordHash: mocks.createDummyPasswordHash,
   verifyPassword: mocks.verifyPassword,
 }));
 
@@ -73,7 +73,7 @@ function validLoginUser() {
 describe('Inicio de sesión', () => {
   beforeEach(() => {
     mocks.findUser.mockResolvedValue(validLoginUser());
-    mocks.hashPassword.mockResolvedValue(dummyPasswordHash);
+    mocks.createDummyPasswordHash.mockResolvedValue(dummyPasswordHash);
     mocks.verifyPassword.mockResolvedValue(true);
     mocks.createAuthSession.mockResolvedValue(sessionResult);
   });
@@ -119,7 +119,7 @@ describe('Inicio de sesión', () => {
     expect(userLookup).toBeLessThan(passwordVerification);
     expect(passwordVerification).toBeLessThan(sessionCreation);
 
-    expect(mocks.hashPassword).not.toHaveBeenCalled();
+    expect(mocks.createDummyPasswordHash).not.toHaveBeenCalled();
     expect(accessTokens.issue).not.toHaveBeenCalled();
 
     expect(result).toEqual({
@@ -174,8 +174,8 @@ describe('Inicio de sesión', () => {
     );
   });
 
-  it('normaliza el correo y conserva la contraseña original durante el login', async () => {
-    const password = ' Clave de prueba ';
+  it('normaliza el correo y entrega la contraseña en NFC con sus espacios', async () => {
+    const password = ' Cafe\u0301 de prueba ';
 
     await loginUser(
       {
@@ -193,7 +193,10 @@ describe('Inicio de sesión', () => {
       }),
     );
 
-    expect(mocks.verifyPassword).toHaveBeenCalledExactlyOnceWith(password, storedPasswordHash);
+    expect(mocks.verifyPassword).toHaveBeenCalledExactlyOnceWith(
+      password.normalize('NFC'),
+      storedPasswordHash,
+    );
 
     expect(mocks.createAuthSession).toHaveBeenCalledExactlyOnceWith(
       publicUser.id,
@@ -202,24 +205,56 @@ describe('Inicio de sesión', () => {
     );
   });
 
-  it('mantiene la compatibilidad con contraseñas existentes inferiores a 8 caracteres', async () => {
-    const password = 'abc123';
+  it('rechaza una contraseña histórica corta antes de buscar la cuenta', async () => {
+    await expect(
+      loginUser({ ...validLoginInput, password: 'abc123' }, accessTokens),
+    ).rejects.toBeInstanceOf(ZodError);
+    expect(mocks.findUser).not.toHaveBeenCalled();
+    expect(mocks.verifyPassword).not.toHaveBeenCalled();
+    expect(mocks.createAuthSession).not.toHaveBeenCalled();
+  });
 
-    await loginUser(
-      {
-        email: validLoginInput.email,
-        password,
-      },
-      accessTokens,
+  it('comparte la inicialización ficticia concurrente y reutiliza la huella', async () => {
+    vi.resetModules();
+    const { loginUser: login } = await import('../../src/modules/auth/auth.login.js');
+    mocks.findUser.mockResolvedValue(null);
+    let resolveHash!: (value: string) => void;
+    const pending = new Promise<string>((resolve) => {
+      resolveHash = resolve;
+    });
+    mocks.createDummyPasswordHash.mockReturnValueOnce(pending);
+
+    const attempt = () =>
+      expect(login(validLoginInput, accessTokens)).rejects.toMatchObject({
+        code: 'INVALID_CREDENTIALS',
+      });
+    const concurrent = Promise.all([attempt(), attempt()]);
+    await Promise.resolve();
+    resolveHash(dummyPasswordHash);
+    await concurrent;
+    expect(mocks.createDummyPasswordHash).toHaveBeenCalledTimes(1);
+    await attempt();
+    expect(mocks.createDummyPasswordHash).toHaveBeenCalledTimes(1);
+    expect(mocks.verifyPassword).toHaveBeenCalledTimes(3);
+    expect(mocks.createAuthSession).not.toHaveBeenCalled();
+  });
+
+  it('permite reintentar la inicialización ficticia después de un fallo', async () => {
+    vi.resetModules();
+    const { loginUser: login } = await import('../../src/modules/auth/auth.login.js');
+    mocks.findUser.mockResolvedValue(null);
+    const error = new Error('Fallo de inicialización simulado');
+    mocks.createDummyPasswordHash.mockRejectedValueOnce(error);
+    await expect(login(validLoginInput, accessTokens)).rejects.toBe(error);
+    await expect(login(validLoginInput, accessTokens)).rejects.toMatchObject({
+      code: 'INVALID_CREDENTIALS',
+    });
+    expect(mocks.createDummyPasswordHash).toHaveBeenCalledTimes(2);
+    expect(mocks.verifyPassword).toHaveBeenCalledExactlyOnceWith(
+      validLoginInput.password,
+      dummyPasswordHash,
     );
-
-    expect(mocks.verifyPassword).toHaveBeenCalledExactlyOnceWith(password, storedPasswordHash);
-
-    expect(mocks.createAuthSession).toHaveBeenCalledExactlyOnceWith(
-      publicUser.id,
-      storedPasswordHash,
-      accessTokens,
-    );
+    expect(mocks.createAuthSession).not.toHaveBeenCalled();
   });
 
   it('rechaza datos inválidos antes de consultar la cuenta', async () => {

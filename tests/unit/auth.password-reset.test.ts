@@ -574,7 +574,7 @@ describe('Restablecimiento transaccional de contraseña', () => {
     expect(transactionCompletion).toBeLessThan(notification);
   });
 
-  it('espera a que termine bcrypt antes de abrir la transacción', async () => {
+  it('espera a que termine Argon2id antes de abrir la transacción', async () => {
     let finishHashing!: (hash: string) => void;
     let notifyHashingStarted!: () => void;
 
@@ -656,7 +656,7 @@ describe('Restablecimiento transaccional de contraseña', () => {
         expiresAt: now,
       },
     ],
-  ] as const)('rechaza un token %s antes de calcular bcrypt', async (_scenario, resetToken) => {
+  ] as const)('rechaza un token %s antes de calcular Argon2id', async (_scenario, resetToken) => {
     mocks.findResetToken.mockResolvedValue(resetToken);
 
     const result = resetPassword(token, newPassword);
@@ -700,9 +700,11 @@ describe('Restablecimiento transaccional de contraseña', () => {
   it.each([
     ['ausente', undefined],
     ['vacía', ''],
-    ['de 7 caracteres', 'a'.repeat(7)],
-    ['de 7 puntos de código Unicode', '😀'.repeat(7)],
-    ['de 73 bytes UTF-8', `${'á'.repeat(36)}a`],
+    ['de 14 caracteres', 'a'.repeat(14)],
+    ['de 14 puntos de código Unicode', '😀'.repeat(14)],
+    ['de 129 puntos de código', '😀'.repeat(129)],
+    ['excluida', 'StudelyxWallet2026'],
+    ['Unicode malformada', newPassword + '\ud800'],
   ] as const)('rechaza una nueva contraseña %s sin consumir el token', async (_scenario, input) => {
     await expect(resetPassword(token, input)).rejects.toBeInstanceOf(ZodError);
 
@@ -716,32 +718,30 @@ describe('Restablecimiento transaccional de contraseña', () => {
   });
 
   it.each([
-    ['8 caracteres', 'Abcd123!'],
-    ['8 puntos de código Unicode', '😀'.repeat(8)],
+    ['15 caracteres', 'NuevaClave2026!'],
+    ['128 puntos de código Unicode', '😀'.repeat(128)],
     ['72 bytes UTF-8', 'á'.repeat(36)],
-    ['espacios iniciales y finales', ' Abc123 '],
-  ] as const)(
-    'acepta una nueva contraseña con %s sin modificar su contenido',
-    async (_scenario, password) => {
-      await expect(resetPassword(token, password)).resolves.toBeUndefined();
+    ['espacios iniciales y finales', ' frase de prueba '],
+    ['Unicode descompuesto', 'Cafe\u0301 en la terraza'],
+  ] as const)('entrega en NFC una nueva contraseña con %s', async (_scenario, password) => {
+    await expect(resetPassword(token, password)).resolves.toBeUndefined();
 
-      expect(mocks.hashPassword).toHaveBeenCalledExactlyOnceWith(password);
+    expect(mocks.hashPassword).toHaveBeenCalledExactlyOnceWith(password.normalize('NFC'));
 
-      expect(mocks.updateUser).toHaveBeenCalledExactlyOnceWith({
-        where: {
-          id: eligibleUser.id,
-        },
-        data: {
-          passwordHash: newPasswordHash,
-        },
-        select: {
-          id: true,
-        },
-      });
+    expect(mocks.updateUser).toHaveBeenCalledExactlyOnceWith({
+      where: {
+        id: eligibleUser.id,
+      },
+      data: {
+        passwordHash: newPasswordHash,
+      },
+      select: {
+        id: true,
+      },
+    });
 
-      expect(mocks.transactionCompleted).toHaveBeenCalledTimes(1);
-    },
-  );
+    expect(mocks.transactionCompleted).toHaveBeenCalledTimes(1);
+  });
 
   it('rechaza la operación si la cuenta desapareció antes de adquirir el bloqueo', async () => {
     mocks.lockUser.mockResolvedValue([]);
@@ -877,7 +877,7 @@ describe('Restablecimiento transaccional de contraseña', () => {
     expect(mocks.sendEmail).toHaveBeenCalledTimes(1);
   });
 
-  it('propaga un fallo de consulta preliminar sin calcular bcrypt', async () => {
+  it('propaga un fallo de consulta preliminar sin calcular Argon2id', async () => {
     const error = new Error('Error simulado de consulta');
 
     mocks.findResetToken.mockRejectedValueOnce(error);
@@ -889,7 +889,7 @@ describe('Restablecimiento transaccional de contraseña', () => {
     expect(mocks.sendEmail).not.toHaveBeenCalled();
   });
 
-  it('propaga un fallo de bcrypt sin abrir la transacción', async () => {
+  it('propaga un fallo de Argon2id sin abrir la transacción', async () => {
     const error = new Error('Error simulado de hashing');
 
     mocks.hashPassword.mockRejectedValueOnce(error);

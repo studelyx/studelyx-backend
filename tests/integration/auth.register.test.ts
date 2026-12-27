@@ -108,6 +108,35 @@ describe('Registro y verificación de correo electrónico', () => {
   });
 
   describe('POST /api/auth/register', () => {
+    it('rechaza una contraseña excluida antes de crear la cuenta', async () => {
+      const password = 'StudelyxWallet2027';
+      const response = await request(app)
+        .post('/api/auth/register')
+        .send({ ...validInput, password });
+      expect(response.status).toBe(400);
+      expect(response.body.error.code).toBe('VALIDATION_ERROR');
+      expect(response.body.error.details).toContainEqual({
+        field: 'password',
+        message: 'Elige una contraseña menos previsible.',
+      });
+      expect(response.text).not.toContain(password);
+      expect(mocks.registerUser).not.toHaveBeenCalled();
+      expect(mocks.sendEmailVerification).not.toHaveBeenCalled();
+    });
+
+    it('entrega la contraseña en NFC al registro sin eliminar espacios', async () => {
+      const password = ' Cafe\u0301 de prueba ';
+      const response = await request(app)
+        .post('/api/auth/register')
+        .send({ ...validInput, password });
+      expect(response.status).toBe(201);
+      expect(mocks.registerUser).toHaveBeenCalledExactlyOnceWith({
+        ...validInput,
+        password: password.normalize('NFC'),
+      });
+      expect(response.text).not.toContain(password.normalize('NFC'));
+    });
+
     it('responde 201 con usuario y balances sin entregar una sesión', async () => {
       const response = await request(app).post('/api/auth/register').send(validInput);
 

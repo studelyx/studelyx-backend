@@ -55,13 +55,13 @@ describe('Validación de registro', () => {
     expect(result.success).toBe(false);
   });
 
-  it('rechaza contraseñas que superan 72 bytes aunque tengan menos de 72 caracteres', () => {
+  it('acepta caracteres multibyte que superan 72 bytes', () => {
     const result = registerSchema.safeParse({
       ...validRegistration,
       password: 'á'.repeat(37),
     });
 
-    expect(result.success).toBe(false);
+    expect(result.success).toBe(true);
   });
 
   it.each([
@@ -93,10 +93,10 @@ describe('Validación de registro', () => {
     expect(registerSchema.shape.password).toBe(passwordSchema);
   });
 
-  it('rechaza una contraseña de exactamente 7 caracteres', () => {
+  it('rechaza una contraseña de exactamente 14 caracteres', () => {
     const result = registerSchema.safeParse({
       ...validRegistration,
-      password: 'a'.repeat(7),
+      password: 'a'.repeat(14),
     });
 
     expect(result.success).toBe(false);
@@ -106,15 +106,15 @@ describe('Validación de registro', () => {
         expect.arrayContaining([
           expect.objectContaining({
             path: ['password'],
-            message: 'La contraseña debe tener al menos 8 caracteres.',
+            message: 'La contraseña debe tener al menos 15 caracteres.',
           }),
         ]),
       );
     }
   });
 
-  it.each([8, 9, 10, 11])('acepta una contraseña de %i caracteres', (length) => {
-    const password = 'a'.repeat(length);
+  it.each([15, 16, 127, 128])('acepta una contraseña de %i caracteres', (length) => {
+    const password = 'abecedarioazul'.padEnd(length, 'z');
 
     const result = registerSchema.parse({
       ...validRegistration,
@@ -130,32 +130,24 @@ describe('Política compartida de nuevas contraseñas', () => {
     expect(passwordSchema.safeParse('').success).toBe(false);
   });
 
-  it('rechaza 4 emojis aunque ocupen 8 unidades UTF-16', () => {
-    const password = '😀'.repeat(4);
-
-    expect(password.length).toBe(8);
-    expect(Array.from(password)).toHaveLength(4);
-    expect(passwordSchema.safeParse(password).success).toBe(false);
-  });
-
-  it('rechaza exactamente 7 puntos de código Unicode', () => {
-    const password = '😀'.repeat(7);
-
-    expect(Array.from(password)).toHaveLength(7);
-    expect(passwordSchema.safeParse(password).success).toBe(false);
-  });
-
-  it('acepta exactamente 8 puntos de código Unicode', () => {
+  it('rechaza 8 emojis aunque ocupen 16 unidades UTF-16', () => {
     const password = '😀'.repeat(8);
+    expect(password.length).toBe(16);
+    expect(passwordSchema.safeParse(password).success).toBe(false);
+  });
 
-    expect(Array.from(password)).toHaveLength(8);
+  it('rechaza exactamente 14 puntos de código Unicode', () => {
+    expect(passwordSchema.safeParse('😀'.repeat(14)).success).toBe(false);
+  });
+
+  it('acepta exactamente 15 puntos de código Unicode', () => {
+    const password = '😀'.repeat(15);
     expect(passwordSchema.parse(password)).toBe(password);
   });
 
-  it('acepta una combinación de 8 caracteres ASCII y Unicode', () => {
-    const password = 'Ab1!áñ😀界';
-
-    expect(Array.from(password)).toHaveLength(8);
+  it('acepta una combinación de 15 caracteres ASCII y Unicode', () => {
+    const password = 'Ab1!áñ😀界abcdefg';
+    expect(Array.from(password)).toHaveLength(15);
     expect(passwordSchema.parse(password)).toBe(password);
   });
 
@@ -166,11 +158,9 @@ describe('Política compartida de nuevas contraseñas', () => {
     expect(passwordSchema.parse(password)).toBe(password);
   });
 
-  it('rechaza 73 bytes ASCII', () => {
-    const password = 'a'.repeat(73);
-
-    expect(Buffer.byteLength(password, 'utf8')).toBe(73);
-    expect(passwordSchema.safeParse(password).success).toBe(false);
+  it('acepta 73 bytes ASCII', () => {
+    const password = 'b'.repeat(73);
+    expect(passwordSchema.parse(password)).toBe(password);
   });
 
   it('acepta exactamente 72 bytes UTF-8 con caracteres multibyte', () => {
@@ -180,11 +170,11 @@ describe('Política compartida de nuevas contraseñas', () => {
     expect(passwordSchema.parse(password)).toBe(password);
   });
 
-  it('rechaza exactamente 73 bytes UTF-8 con caracteres multibyte', () => {
+  it('acepta exactamente 73 bytes UTF-8 con caracteres multibyte', () => {
     const password = `${'á'.repeat(36)}a`;
 
     expect(Buffer.byteLength(password, 'utf8')).toBe(73);
-    expect(passwordSchema.safeParse(password).success).toBe(false);
+    expect(passwordSchema.parse(password)).toBe(password);
   });
 
   it('acepta exactamente 72 bytes UTF-8 con emojis', () => {
@@ -194,32 +184,72 @@ describe('Política compartida de nuevas contraseñas', () => {
     expect(passwordSchema.parse(password)).toBe(password);
   });
 
-  it('rechaza emojis que superan el límite de bytes de bcrypt', () => {
+  it('acepta emojis que superan 72 bytes', () => {
     const password = '😀'.repeat(19);
 
     expect(Buffer.byteLength(password, 'utf8')).toBe(76);
-    expect(passwordSchema.safeParse(password).success).toBe(false);
+    expect(passwordSchema.parse(password)).toBe(password);
   });
 
   it('conserva los espacios iniciales y finales como parte de la contraseña', () => {
-    const password = ' Abc123 ';
-
-    expect(Array.from(password)).toHaveLength(8);
+    const password = '  frase  con espacios  ';
     expect(passwordSchema.parse(password)).toBe(password);
   });
 
   it('conserva las mayúsculas y minúsculas originales', () => {
-    const password = 'AbCdEfGh';
+    const password = 'AbCdEfGhAbCdEfGh';
 
     expect(passwordSchema.parse(password)).toBe(password);
   });
 
-  it('conserva la representación Unicode original sin normalizarla', () => {
-    const password = 'Cafe\u0301Abcd';
-
-    expect(password).not.toBe(password.normalize('NFC'));
-    expect(passwordSchema.parse(password)).toBe(password);
+  it('devuelve la representación NFC', () => {
+    const password = 'Cafe\u0301 en la terraza';
+    expect(passwordSchema.parse(password)).toBe('Café en la terraza');
   });
+
+  it.each(['\ud800', '\udfff', '\udc00\ud800'])(
+    'rechaza Unicode malformado en ambos esquemas (caso %#)',
+    (invalid) => {
+      const password = validRegistration.password + invalid;
+      expect(passwordSchema.safeParse(password).success).toBe(false);
+      expect(loginSchema.shape.password.safeParse(password).success).toBe(false);
+    },
+  );
+
+  it('rechaza 15 puntos que se reducen a 14 en NFC', () => {
+    const password = 'x'.repeat(13) + 'e\u0301';
+    expect(passwordSchema.safeParse(password).success).toBe(false);
+    expect(loginSchema.shape.password.safeParse(password).success).toBe(false);
+  });
+
+  it('acepta 129 puntos que se reducen a 128 en NFC', () => {
+    const password = 'x'.repeat(127) + 'e\u0301';
+    expect(passwordSchema.parse(password)).toBe(password.normalize('NFC'));
+    expect(loginSchema.shape.password.parse(password)).toBe(password.normalize('NFC'));
+  });
+
+  it.each(['x', '😀'])('rechaza 129 puntos de código de %s', (character) => {
+    expect(passwordSchema.safeParse(character.repeat(129)).success).toBe(false);
+    expect(loginSchema.shape.password.safeParse(character.repeat(129)).success).toBe(false);
+  });
+
+  it.each(['StudelyxWallet', 'studelyxwallet'])(
+    'excluye las combinaciones completas de %s solo al establecer contraseñas',
+    (base) => {
+      for (const suffix of ['123', '1234', '2026', '2027']) {
+        const password = base + suffix;
+        expect(passwordSchema.safeParse(password).success).toBe(false);
+        expect(loginSchema.shape.password.parse(password)).toBe(password);
+      }
+    },
+  );
+
+  it.each([' StudelyxWallet123', 'StudelyxWallet123 ', 'STUDELYXWALLET123', 'xStudelyxWallet123x'])(
+    'conserva la coincidencia exacta de la lista en el caso %#',
+    (password) => {
+      expect(passwordSchema.parse(password)).toBe(password);
+    },
+  );
 });
 
 describe('Validación internacional del país', () => {
@@ -334,22 +364,12 @@ describe('Validación de login', () => {
     expect(result.success).toBe(false);
   });
 
-  it.each([1, 7, 8, 11, 12])(
-    'mantiene la compatibilidad con contraseñas existentes de %i caracteres',
-    (length) => {
-      const password = 'a'.repeat(length);
-
-      const result = loginSchema.parse({
-        email: validRegistration.email,
-        password,
-      });
-
-      expect(result.password).toBe(password);
-    },
-  );
+  it.each([1, 7, 8, 11, 12])('rechaza contraseñas históricas de %i caracteres', (length) => {
+    expect(loginSchema.shape.password.safeParse('a'.repeat(length)).success).toBe(false);
+  });
 
   it('conserva los espacios de la contraseña durante el login', () => {
-    const password = ' Clave ';
+    const password = ' Clave de prueba ';
 
     const result = loginSchema.parse({
       email: validRegistration.email,
@@ -372,7 +392,7 @@ describe('Validación de login', () => {
     expect(result.password).toBe(password);
   });
 
-  it('rechaza una contraseña de 73 bytes UTF-8 durante el login', () => {
+  it('acepta una contraseña de 73 bytes UTF-8 durante el login', () => {
     const password = `${'á'.repeat(36)}a`;
 
     expect(Buffer.byteLength(password, 'utf8')).toBe(73);
@@ -382,7 +402,7 @@ describe('Validación de login', () => {
       password,
     });
 
-    expect(result.success).toBe(false);
+    expect(result.success).toBe(true);
   });
 });
 
@@ -432,18 +452,18 @@ describe('Validación del restablecimiento de contraseña', () => {
   });
 
   it.each([
-    ['8 caracteres', 'Abcd123!'],
-    ['8 puntos de código Unicode', '😀'.repeat(8)],
+    ['15 caracteres', 'NuevaClave2026!'],
+    ['128 puntos de código Unicode', '😀'.repeat(128)],
     ['72 bytes UTF-8', 'á'.repeat(36)],
-    ['espacios iniciales y finales', ' Abc123 '],
-    ['Unicode sin normalizar', 'Cafe\u0301Abcd'],
-  ] as const)('conserva una contraseña con %s', (_scenario, password) => {
+    ['espacios iniciales y finales', ' frase de prueba '],
+    ['Unicode sin normalizar', 'Cafe\u0301 en la terraza'],
+  ] as const)('devuelve en NFC una contraseña con %s', (_scenario, password) => {
     const result = resetPasswordSchema.parse({
       token,
       newPassword: password,
     });
 
-    expect(result.newPassword).toBe(password);
+    expect(result.newPassword).toBe(password.normalize('NFC'));
     expect(result.token).toBe(token);
   });
 
@@ -457,9 +477,9 @@ describe('Validación del restablecimiento de contraseña', () => {
     ['contraseña nula', { token, newPassword: null }],
     ['contraseña numérica', { token, newPassword: 123 }],
     ['contraseña vacía', { token, newPassword: '' }],
-    ['contraseña corta', { token, newPassword: 'a'.repeat(7) }],
-    ['contraseña Unicode corta', { token, newPassword: '😀'.repeat(7) }],
-    ['contraseña de 73 bytes', { token, newPassword: `${'á'.repeat(36)}a` }],
+    ['contraseña corta', { token, newPassword: 'a'.repeat(14) }],
+    ['contraseña Unicode corta', { token, newPassword: '😀'.repeat(14) }],
+    ['contraseña de 129 puntos', { token, newPassword: '😀'.repeat(129) }],
     ['identificador adicional', { token, newPassword, userId: 'otro-usuario' }],
     ['correo adicional', { token, newPassword, email: 'otro@example.com' }],
   ] as const)('rechaza %s', (_scenario, input) => {

@@ -11,7 +11,7 @@ El archivo `package-lock.json` fija las versiones de las dependencias.
 
 - **API** — TypeScript 7.1.2, Express 5.3.0 y Zod 4.6.7.
 - **Persistencia** — PostgreSQL, Prisma Client y adaptador PostgreSQL 7.10.1, pg 8.23.1.
-- **Autenticación y correo** — bcrypt 6.0.0, jsonwebtoken 9.0.3 y `@aws-sdk/client-ses` 3.1197.0.
+- **Autenticación y correo** — Argon2 0.45.3, jsonwebtoken 9.0.3 y `@aws-sdk/client-ses` 3.1197.0.
 - **Desarrollo y calidad** — tsx 4.23.16, Vitest 5.1.2, Supertest 7.3.2, Prettier 3.10.3 y
   Redocly CLI 2.99.0.
 
@@ -45,18 +45,18 @@ fi
 Completa la configuración local sin publicar credenciales, enlaces de acceso ni secretos en Git.
 Usa secretos aleatorios e independientes para JWT y los límites de solicitudes.
 
-| Variable                                     | Uso                                                                                           |
-| -------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `NODE_ENV`                                   | `development`, `test` o `production`. Por defecto, `development`.                             |
-| `PORT`                                       | Puerto HTTP. Por defecto, `3000`.                                                             |
-| `FRONTEND_URL`                               | Origen del frontend, sin ruta, parámetros ni fragmento. HTTPS explícito en producción.        |
-| `DATABASE_URL`                               | Conexión PostgreSQL de la aplicación y del seed.                                              |
-| `DIRECT_URL`                                 | Conexión de Prisma para las migraciones.                                                      |
-| `JWT_ACCESS_SECRET`                          | Secreto de firma de al menos 32 bytes UTF-8.                                                  |
-| `AUTH_RATE_LIMIT_SECRET`                     | Clave HMAC de 64 caracteres hexadecimales en minúsculas.                                      |
-| `INITIAL_USD_BALANCE`                        | Saldo ficticio no negativo, hasta 12 dígitos enteros y 2 decimales. Sin valor predeterminado. |
-| `AWS_REGION`, `SES_FROM_EMAIL`               | Región y remitente autorizado de SES.                                                         |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Solo si el entorno suministra credenciales de AWS por variables.                              |
+| Variable                                     | Uso                                                                                                                                                                                         |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NODE_ENV`                                   | `development`, `test` o `production`. Por defecto, `development`.                                                                                                                           |
+| `PORT`                                       | Puerto HTTP. Por defecto, `3000`.                                                                                                                                                           |
+| `FRONTEND_URL`                               | Origen del frontend, sin ruta, parámetros ni fragmento. HTTPS explícito en producción.                                                                                                      |
+| `DATABASE_URL`                               | Conexión PostgreSQL de la aplicación y del seed.                                                                                                                                            |
+| `DIRECT_URL`                                 | Conexión de Prisma para las migraciones.                                                                                                                                                    |
+| `JWT_ACCESS_SECRET`                          | Secreto de firma de al menos 32 bytes UTF-8.                                                                                                                                                |
+| `AUTH_RATE_LIMIT_SECRET`                     | Clave HMAC de 64 caracteres hexadecimales en minúsculas.                                                                                                                                    |
+| `INITIAL_USD_BALANCE`                        | Saldo ficticio no negativo, hasta 12 dígitos enteros y 2 decimales. La plantilla establece 100.00 USD, modificables mediante configuración. Sin valor predeterminado interno en el backend. |
+| `AWS_REGION`, `SES_FROM_EMAIL`               | Región y remitente autorizado de SES.                                                                                                                                                       |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Solo si el entorno suministra credenciales de AWS por variables.                                                                                                                            |
 
 En desarrollo y pruebas, el origen predeterminado es `http://localhost:5173`.
 Usa el mismo nombre de host para el frontend y la API local para mantener el ámbito de las cookies.
@@ -113,8 +113,8 @@ El servidor local usa por defecto `http://localhost:3000`.
 Para validar OpenAPI sin telemetría desde Git Bash, ejecuta
 `REDOCLY_TELEMETRY=off npm run validate:openapi`.
 
-**Pruebas automatizadas.** La versión validada de Auth & Users cuenta con 674 pruebas aprobadas
-en 16 archivos. Vitest y Supertest comprueban la lógica y los contratos HTTP con servicios simulados.
+**Pruebas automatizadas.** Vitest y Supertest comprueban la lógica y los contratos HTTP con
+servicios simulados.
 
 **Validaciones funcionales manuales.** Los scripts externos utilizan la aplicación y PostgreSQL
 reales con datos sintéticos y SES simulado. Requieren una base local aislada porque crean y
@@ -156,9 +156,15 @@ Ante un HTTP 429, respeta el tiempo indicado en `Retry-After`.
 
 ## Seguridad y sesiones
 
-- Las contraseñas nuevas requieren al menos 8 puntos de código Unicode y admiten hasta 72 bytes
-  UTF-8. El login acepta contraseñas históricas desde un carácter. Se conservan los espacios y
-  no se normaliza la contraseña. El backend usa bcrypt con factor de trabajo 12.
+- El registro, el login y el restablecimiento requieren Unicode válido y entre 15 y 128 puntos
+  de código después de normalizar a NFC. Se conservan los espacios y se distinguen mayúsculas
+  y minúsculas. No se exige una combinación de tipos de caracteres.
+- Las contraseñas locales se protegen con Argon2id, 65 536 KiB de memoria, 3 iteraciones,
+  paralelismo 1, salida de 32 bytes y una sal aleatoria generada por la biblioteca.
+- Solo al crear o restablecer una contraseña se consulta la [lista local](src/modules/auth/auth.password-blocklist.ts)
+  mediante SHA-256 de la cadena completa en NFC. La huella de consulta se descarta.
+  Las 190 entradas de NCSC y las 8 contextuales cubren una parte de las contraseñas
+  previsibles. La lista podrá ampliarse en el futuro.
 - El registro, la verificación y el restablecimiento no inician sesión automáticamente.
   Los enlaces duran 30 minutos. Completar la operación invalida los demás enlaces pendientes
   del mismo tipo para esa cuenta.
