@@ -7,9 +7,7 @@ datasource db {
   provider = "postgresql"
 }
 
-// ==========================================
-// ENUMS
-// ==========================================
+// =========================================
 
 enum TransactionType {
   EXCHANGE
@@ -47,9 +45,7 @@ enum NotificationType {
   SECURITY
 }
 
-// ==========================================
-// USER
-// ==========================================
+// =========================================
 
 model User {
   id           String  @id @default(cuid())
@@ -80,6 +76,8 @@ model User {
 
   oauthAccounts           OAuthAccount[]
   emailVerificationTokens EmailVerificationToken[]
+  authSessions            AuthSession[]
+  passwordResetTokens     PasswordResetToken[]
   notifications           Notification[]
   transferRequests        TransferRequest[]
 
@@ -121,6 +119,87 @@ model EmailVerificationToken {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+  @@index([expiresAt])
+}
+
+// ==========================================
+// AUTH SESSIONS
+// ==========================================
+
+model AuthSession {
+  id     String @id @default(cuid())
+  userId String
+
+  expiresAt DateTime
+  revokedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  refreshTokens AuthRefreshToken[]
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+// ==========================================
+// AUTH REFRESH TOKENS
+// ==========================================
+
+model AuthRefreshToken {
+  id        String @id @default(cuid())
+  sessionId String
+
+  // Huella SHA-256 hexadecimal; nunca el token original.
+  tokenHash String @unique @db.Char(64)
+
+  expiresAt DateTime
+  usedAt    DateTime?
+
+  createdAt DateTime @default(now())
+
+  session AuthSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId])
+  @@index([expiresAt])
+}
+
+// ==========================================
+// PASSWORD RESET TOKENS
+// ==========================================
+
+model PasswordResetToken {
+  id     String @id @default(cuid())
+  userId String
+
+  // Huella SHA-256 hexadecimal; nunca el token original.
+  tokenHash String @unique @db.Char(64)
+
+  expiresAt DateTime
+  usedAt    DateTime?
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// ==========================================
+// AUTH RATE LIMIT
+// ==========================================
+
+model AuthRateLimit {
+  // Identificador HMAC-SHA256 hexadecimal.
+  // No almacena directamente correos electrónicos ni direcciones IP.
+  keyHash String @id @db.Char(64)
+
+  attempts  Int
+  expiresAt DateTime @db.Timestamptz(3)
+
   @@index([expiresAt])
 }
 
