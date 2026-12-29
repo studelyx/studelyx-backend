@@ -23,8 +23,9 @@ El archivo `package-lock.json` fija las versiones de las dependencias.
 
 ## Clonación e instalación
 
-Ejecuta los comandos desde Git Bash. Para reproducir la instalación, usa `npm ci` con el archivo
-de bloqueo de la revisión que vas a validar.
+Los comandos de esta guía son compatibles con Windows usando Git Bash y con macOS usando
+zsh o Bash. Para reproducir la instalación, usa `npm ci` con el archivo de bloqueo de la revisión
+que vas a validar.
 
 ```bash
 git clone --branch develop https://github.com/studelyx/studelyx-backend.git
@@ -134,18 +135,21 @@ bases de datos compartidas ni credenciales reales de AWS y no realiza despliegue
 
 ## Endpoints implementados
 
-| Método | Ruta                            | Función                                                         |
-| ------ | ------------------------------- | --------------------------------------------------------------- |
-| GET    | `/api/health`                   | Comprueba que la API responde.                                  |
-| POST   | `/api/auth/register`            | Crea la cuenta y la billetera e intenta enviar la verificación. |
-| POST   | `/api/auth/login`               | Inicia una sesión.                                              |
-| POST   | `/api/auth/verify-email`        | Verifica el correo mediante un enlace.                          |
-| POST   | `/api/auth/resend-verification` | Solicita otro enlace de verificación.                           |
-| POST   | `/api/auth/forgot-password`     | Solicita un enlace de recuperación.                             |
-| POST   | `/api/auth/reset-password`      | Restablece la contraseña y revoca las sesiones anteriores.      |
-| POST   | `/api/auth/refresh`             | Rota el refresh token y renueva el acceso.                      |
-| POST   | `/api/auth/logout`              | Revoca la sesión identificada.                                  |
-| GET    | `/api/auth/me`                  | Consulta los datos del usuario autenticado.                     |
+| Método | Ruta              | Función                                      |
+| ------ | ----------------- | -------------------------------------------- |
+| GET    | `/api/health`     | Comprueba que la API responde.               |
+| GET    | `/api/wallet`     | Consulta la billetera propia y sus balances. |
+| GET    | `/api/currencies` | Consulta el catálogo de monedas activas.     |
+
+| POST | `/api/auth/register` | Crea la cuenta y la billetera e intenta enviar la verificación. |
+| POST | `/api/auth/login` | Inicia una sesión. |
+| POST | `/api/auth/verify-email` | Verifica el correo mediante un enlace. |
+| POST | `/api/auth/resend-verification` | Solicita otro enlace de verificación. |
+| POST | `/api/auth/forgot-password` | Solicita un enlace de recuperación. |
+| POST | `/api/auth/reset-password` | Restablece la contraseña y revoca las sesiones anteriores. |
+| POST | `/api/auth/refresh` | Rota el refresh token y renueva el acceso. |
+| POST | `/api/auth/logout` | Revoca la sesión identificada. |
+| GET | `/api/auth/me` | Consulta los datos del usuario autenticado. |
 
 ## Contrato de la API
 
@@ -185,3 +189,59 @@ Auth & Users incluye registro, verificación de correo, recuperación de contras
 de sesiones. Quedan pendientes Google OAuth y las reglas de completitud del perfil.
 Antes del despliegue, valida las cookies y la identificación de IP con los dominios y proxies
 definitivos. El equipo integra los cambios en `develop` mediante pull requests.
+
+## Wallet & Currencies: avance del módulo
+
+| Método | Ruta              | Estado                                         |
+| ------ | ----------------- | ---------------------------------------------- |
+| GET    | `/api/wallet`     | Implementado; pruebas automatizadas aprobadas. |
+| GET    | `/api/currencies` | Implementado; pruebas automatizadas aprobadas. |
+
+Ambas consultas requieren un access token Bearer, una sesión vigente,
+una cuenta activa y el correo verificado.
+
+### Billetera propia
+
+- La identidad procede exclusivamente de la sesión.
+- Los parámetros enviados por el cliente no permiten seleccionar otra billetera.
+- Los balances se ordenan por código de moneda.
+- Los importes se devuelven como texto con ocho decimales fijos.
+- `decimalPlaces` describe la presentación de la moneda, sin modificar el importe.
+- Las monedas inactivas conservan sus balances visibles.
+- Una billetera ausente devuelve `404 WALLET_NOT_FOUND`.
+- No se crean billeteras ni balances durante la consulta.
+
+### Catálogo de monedas
+
+- Devuelve únicamente las monedas activas, ordenadas por código.
+- Incluye código, nombre, símbolo y decimales de presentación.
+- Si no hay monedas activas, responde HTTP 200 con una lista vacía.
+- Los parámetros del cliente no permiten consultar monedas inactivas.
+- No modifica el catálogo.
+
+### Validación y alcance
+
+Ambas consultas utilizan `Cache-Control: no-store`.
+No incluyen tasas, totales convertidos ni movimientos.
+
+Se incorporaron 41 pruebas:
+
+- Wallet: 8 unitarias y 17 HTTP.
+- Currencies: 3 unitarias y 13 HTTP.
+
+La suite automatizada pasó con 748 pruebas en 20 archivos.
+Estas pruebas simulan las consultas de PostgreSQL.
+
+Además, se aprobaron 43 comprobaciones contra PostgreSQL 16.14
+en una base local temporal y aislada. Se verificaron el acceso
+a la billetera propia, el aislamiento entre usuarios, la precisión
+decimal, el catálogo de monedas y los controles de autenticación.
+
+La limpieza final confirmó que las 15 tablas conservaron
+exactamente su estado inicial.
+
+Esta validación corresponde al backend. No acredita todavía
+la integración completa desde el navegador ni el envío real de correos.
+
+El contrato está en [wallet-currencies.yaml](docs/api/wallet-currencies.yaml),
+referenciado desde el OpenAPI principal.
