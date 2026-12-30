@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { SUPPORTED_CURRENCIES } from '../../src/config/supported-currencies.js';
 
 const mocks = vi.hoisted(() => ({
   findCurrencies: vi.fn(),
@@ -26,7 +27,11 @@ describe('Catálogo de monedas activas', () => {
     ]);
   });
 
-  it('consulta solo monedas activas, ordenadas y con los campos públicos', async () => {
+  it('limita el catálogo a las cuatro monedas aprobadas', () => {
+    expect([...SUPPORTED_CURRENCIES].sort()).toEqual(['ARS', 'COP', 'PEN', 'USD']);
+  });
+
+  it('consulta solo monedas activas y soportadas, ordenadas y con campos públicos', async () => {
     expect(await listActiveCurrencies()).toEqual([
       {
         code: 'USD',
@@ -37,7 +42,10 @@ describe('Catálogo de monedas activas', () => {
     ]);
 
     expect(mocks.findCurrencies).toHaveBeenCalledWith({
-      where: { active: true },
+      where: {
+        active: true,
+        code: { in: [...SUPPORTED_CURRENCIES] },
+      },
       orderBy: { code: 'asc' },
       select: {
         code: true,

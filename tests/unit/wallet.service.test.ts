@@ -38,11 +38,25 @@ describe('Consulta de billetera propia', () => {
 
     const result = await getOwnWallet('user-a');
 
-    expect(mocks.findWallet).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { userId: 'user-a' },
-      }),
-    );
+    expect(mocks.findWallet).toHaveBeenCalledWith({
+      where: { userId: 'user-a' },
+      select: {
+        id: true,
+        balances: {
+          orderBy: { currencyCode: 'asc' },
+          select: {
+            currencyCode: true,
+            amount: true,
+            currency: {
+              select: {
+                decimalPlaces: true,
+                active: true,
+              },
+            },
+          },
+        },
+      },
+    });
 
     expect(result).toEqual({
       id: 'wallet-a',
@@ -54,6 +68,36 @@ describe('Consulta de billetera propia', () => {
           active: false,
         },
       ],
+      totalUsd: null,
+      totalUsdReason: 'RATES_UNAVAILABLE',
+    });
+  });
+
+  it('conserva los saldos por moneda sin sumarlos cuando faltan tasas', async () => {
+    mocks.findWallet.mockResolvedValue({
+      id: 'wallet-a',
+      balances: [
+        {
+          currencyCode: 'PEN',
+          amount: new Prisma.Decimal('25.75'),
+          currency: { decimalPlaces: 2, active: true },
+        },
+        {
+          currencyCode: 'USD',
+          amount: new Prisma.Decimal('100'),
+          currency: { decimalPlaces: 2, active: true },
+        },
+      ],
+    });
+
+    expect(await getOwnWallet('user-a')).toEqual({
+      id: 'wallet-a',
+      balances: [
+        { currencyCode: 'PEN', amount: '25.75000000', decimalPlaces: 2, active: true },
+        { currencyCode: 'USD', amount: '100.00000000', decimalPlaces: 2, active: true },
+      ],
+      totalUsd: null,
+      totalUsdReason: 'RATES_UNAVAILABLE',
     });
   });
 
@@ -89,6 +133,8 @@ describe('Consulta de billetera propia', () => {
     expect(await getOwnWallet('user-a')).toEqual({
       id: 'wallet-a',
       balances: [],
+      totalUsd: null,
+      totalUsdReason: 'RATES_UNAVAILABLE',
     });
   });
 

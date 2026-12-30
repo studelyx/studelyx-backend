@@ -98,10 +98,55 @@ describe('GET /api/wallet', () => {
             active: true,
           },
         ],
+        totalUsd: null,
+        totalUsdReason: 'RATES_UNAVAILABLE',
       },
     });
 
     expect(response.headers['set-cookie']).toBeUndefined();
+  });
+
+  it('preserva saldos exactos de dos monedas sin calcular un total en USD', async () => {
+    mocks.findWallet.mockResolvedValue({
+      id: 'wallet-a',
+      balances: [
+        {
+          currencyCode: 'PEN',
+          amount: new Prisma.Decimal('0.00000001'),
+          currency: { decimalPlaces: 2, active: false },
+        },
+        {
+          currencyCode: 'USD',
+          amount: new Prisma.Decimal('999999999999.99999999'),
+          currency: { decimalPlaces: 2, active: true },
+        },
+      ],
+    });
+
+    const response = await request(app).get('/api/wallet').auth(token, { type: 'bearer' });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({
+      data: {
+        id: 'wallet-a',
+        balances: [
+          {
+            currencyCode: 'PEN',
+            amount: '0.00000001',
+            decimalPlaces: 2,
+            active: false,
+          },
+          {
+            currencyCode: 'USD',
+            amount: '999999999999.99999999',
+            decimalPlaces: 2,
+            active: true,
+          },
+        ],
+        totalUsd: null,
+        totalUsdReason: 'RATES_UNAVAILABLE',
+      },
+    });
   });
 
   it.each([undefined, 'Basic abc', 'Bearer token-invalido'])(

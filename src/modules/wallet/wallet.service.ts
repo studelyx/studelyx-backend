@@ -34,5 +34,7 @@ export async function getOwnWallet(userId: string) {
       decimalPlaces: balance.currency.decimalPlaces,
       active: balance.currency.active,
     })),
+    totalUsd: null,
+    totalUsdReason: 'RATES_UNAVAILABLE' as const,
   };
 }

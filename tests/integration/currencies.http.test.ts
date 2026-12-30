@@ -1,6 +1,7 @@
 import type { Express } from 'express';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SUPPORTED_CURRENCIES } from '../../src/config/supported-currencies.js';
 import { createAccessTokenService } from '../../src/modules/auth/auth.jwt.js';
 
 vi.mock('dotenv/config', () => ({}));
@@ -146,19 +147,26 @@ describe('GET /api/currencies', () => {
     expect(response.body).toEqual({ data: [] });
   });
 
-  it('los parámetros no permiten pedir monedas inactivas', async () => {
-    const response = await request(app)
-      .get('/api/currencies?active=false')
-      .auth(token, { type: 'bearer' });
+  it.each(['active=false', 'code=EUR'])(
+    'mantiene los filtros del catálogo ante el parámetro %s',
+    async (query) => {
+      const response = await request(app)
+        .get(`/api/currencies?${query}`)
+        .auth(token, { type: 'bearer' });
 
-    expect(response.status).toBe(200);
-
-    expect(mocks.findCurrencies).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { active: true },
-      }),
-    );
-  });
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({ data: catalog });
+      expect(mocks.findCurrencies).toHaveBeenCalledTimes(1);
+      expect(mocks.findCurrencies).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            active: true,
+            code: { in: [...SUPPORTED_CURRENCIES] },
+          },
+        }),
+      );
+    },
+  );
 
   it('oculta los detalles de un fallo de PostgreSQL', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
