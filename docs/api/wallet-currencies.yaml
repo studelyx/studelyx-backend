@@ -1,0 +1,199 @@
+openapi: 3.1.0
+
+info:
+  title: Studelyx Wallet & Currencies
+  version: 0.2.0
+  description: |
+    Consultas autenticadas de solo lectura para la billetera propia
+    y el catálogo de monedas activas soportadas por Studelyx.
+
+servers:
+  - url: http://localhost:3000/api
+
+tags:
+  - name: Wallet
+  - name: Currencies
+
+paths:
+  /wallet:
+    get:
+      tags: [Wallet]
+      operationId: getOwnWallet
+      summary: Consultar la billetera propia
+      description: |
+        Requiere Bearer, sesión vigente, cuenta activa y correo verificado.
+        La sesión identifica al propietario. Los parámetros de la solicitud
+        no permiten seleccionar otro usuario ni otra billetera.
+
+        Devuelve los balances persistidos, incluidos los de monedas inactivas
+        o fuera del catálogo. No crea registros ni modifica saldos.
+
+        Sin cotización válida, devuelve HTTP 200 con los balances disponibles,
+        totalUsd en null y totalUsdReason en RATES_UNAVAILABLE.
+        S1-04 solo contempla este estado. La valoración en USD
+        se habilitará al integrar el servicio de tasas de S1-08.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Billetera del usuario autenticado
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletResponse'
+        '401':
+          $ref: './openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: './openapi.yaml#/components/responses/Forbidden'
+        '404':
+          description: WALLET_NOT_FOUND. El usuario no tiene billetera.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: WALLET_NOT_FOUND
+                  message: No se encontró una billetera para tu cuenta.
+        '503':
+          $ref: './openapi.yaml#/components/responses/AuthUnavailable'
+        '500':
+          $ref: './openapi.yaml#/components/responses/InternalError'
+
+  /currencies:
+    get:
+      tags: [Currencies]
+      operationId: listActiveCurrencies
+      summary: Consultar las monedas activas
+      description: |
+        Requiere Bearer, sesión vigente, cuenta activa y correo verificado.
+        Devuelve solo monedas soportadas y activas, ordenadas por código.
+        Si ninguna cumple ambas condiciones, devuelve HTTP 200 con data vacío.
+        Los parámetros de consulta no permiten ampliar el catálogo.
+        No modifica monedas ni consulta proveedores de tasas.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Catálogo de monedas soportadas y activas. Puede estar vacío.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrenciesResponse'
+        '401':
+          $ref: './openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: './openapi.yaml#/components/responses/Forbidden'
+        '503':
+          $ref: './openapi.yaml#/components/responses/AuthUnavailable'
+        '500':
+          $ref: './openapi.yaml#/components/responses/InternalError'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      $ref: './openapi.yaml#/components/securitySchemes/bearerAuth'
+
+  schemas:
+    WalletBalance:
+      type: object
+      additionalProperties: false
+      required: [currencyCode, amount, decimalPlaces, active]
+      properties:
+        currencyCode:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          description: Código del balance persistido, aunque esté fuera del catálogo activo.
+          example: USD
+        amount:
+          type: string
+          pattern: '^(0|[1-9][0-9]{0,11})\.[0-9]{8}$'
+          description: |
+            Decimal no negativo exacto con ocho decimales fijos.
+            decimalPlaces indica la precisión de presentación de la moneda;
+            no autoriza redondear el dato transportado por la API.
+          example: '100.00000000'
+        decimalPlaces:
+          type: integer
+          minimum: 0
+          example: 2
+        active:
+          type: boolean
+          description: |
+            Estado de la moneda en la base de datos. Para conocer las monedas
+            disponibles se consulta el catálogo de /currencies.
+
+    WalletResponse:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [id, balances, totalUsd, totalUsdReason]
+          properties:
+            id:
+              type: string
+            balances:
+              type: array
+              description: Balances existentes ordenados por currencyCode.
+              items:
+                $ref: '#/components/schemas/WalletBalance'
+            totalUsd:
+              type: [string, 'null']
+              pattern: '^(0|[1-9][0-9]*)(\.[0-9]+)?$'
+              description: |
+                Total equivalente en USD como texto decimal no negativo.
+                Si falta una cotización necesaria, el total es null.
+                No se devuelven conversiones parciales.
+            totalUsdReason:
+              type: [string, 'null']
+              description: Motivo de la falta de valoración o null si el total está disponible.
+          oneOf:
+            - properties:
+                totalUsd:
+                  type: 'null'
+                totalUsdReason:
+                  const: RATES_UNAVAILABLE
+            - properties:
+                totalUsd:
+                  type: string
+                totalUsdReason:
+                  type: 'null'
+
+    ActiveCurrency:
+      type: object
+      additionalProperties: false
+      required: [code, name, symbol, decimalPlaces]
+      properties:
+        code:
+          $ref: './openapi.yaml#/components/schemas/CurrencyCode'
+        name:
+          type: string
+        symbol:
+          type: string
+        decimalPlaces:
+          type: integer
+          minimum: 0
+          example: 2
+
+    CurrenciesResponse:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: array
+          description: Monedas soportadas y activas ordenadas por code. Puede estar vacío.
+          items:
+            $ref: '#/components/schemas/ActiveCurrency'

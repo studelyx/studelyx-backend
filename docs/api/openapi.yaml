@@ -35,6 +35,11 @@ tags:
     description: Estado del servicio
   - name: Auth
     description: Autenticación y gestión de sesiones
+  - name: Wallet
+    description: Consulta de billetera propia del usuario autenticado.
+  - name: Currencies
+    description: Consulta del catálogo de monedas activas.
+
   - name: ExchangeRates
     description: Tasas de referencia entre las monedas activas del proyecto.
 
@@ -779,6 +784,12 @@ paths:
           $ref: '#/components/responses/AuthUnavailable'
         '500':
           $ref: '#/components/responses/InternalError'
+
+  /wallet:
+    $ref: './wallet-currencies.yaml#/paths/~1wallet'
+
+  /currencies:
+    $ref: './wallet-currencies.yaml#/paths/~1currencies'
 
 components:
   securitySchemes:

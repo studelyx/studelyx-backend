@@ -1,11 +1,10 @@
 import { prisma } from '../../config/database.js';
 import { readInitialUsdBalance } from '../../config/service-env.js';
+import { SUPPORTED_CURRENCIES } from '../../config/supported-currencies.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { AuthError } from './auth.errors.js';
 import { hashPassword } from './auth.password.js';
 import { registerSchema } from './auth.schemas.js';
-
-const INITIAL_CURRENCIES = ['USD', 'ARS', 'COP', 'PEN'];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -79,7 +78,7 @@ export async function registerUser(input: unknown) {
       const currencies = await transaction.currency.findMany({
         where: {
           code: {
-            in: INITIAL_CURRENCIES,
+            in: [...SUPPORTED_CURRENCIES],
           },
           active: true,
         },
@@ -90,7 +89,7 @@ export async function registerUser(input: unknown) {
 
       const availableCodes = new Set(currencies.map((currency) => currency.code));
 
-      const allCurrenciesAvailable = INITIAL_CURRENCIES.every((code) => availableCodes.has(code));
+      const allCurrenciesAvailable = SUPPORTED_CURRENCIES.every((code) => availableCodes.has(code));
 
       if (!allCurrenciesAvailable) {
         throw new AuthError(
@@ -113,7 +112,7 @@ export async function registerUser(input: unknown) {
           wallet: {
             create: {
               balances: {
-                create: INITIAL_CURRENCIES.map((currencyCode) => ({
+                create: SUPPORTED_CURRENCIES.map((currencyCode) => ({
                   currencyCode,
                   amount: currencyCode === 'USD' ? initialUsdBalance : '0.00',
                 })),

@@ -6,18 +6,23 @@ import {
   unsupportedMediaType,
 } from './modules/auth/auth.errors.js';
 import { authRouter } from './modules/auth/auth.routes.js';
+import { currenciesRouter } from './modules/currencies/currencies.routes.js';
+import { walletRouter } from './modules/wallet/wallet.routes.js';
 import { exchangeRatesRouter } from './modules/exchange-rates/exchange-rates.routes.js';
 
 export const app = express();
 
 app.disable('x-powered-by');
 
-// Cubrimos también los errores anteriores al controlador y las solicitudes OPTIONS.
-app.use(['/api/auth', '/api/exchange-rates'], (_req, res, next) => {
-  res.setHeader('Cache-Control', 'no-store');
+// Incluye errores anteriores al controlador y solicitudes OPTIONS.
+app.use(
+  ['/api/auth', '/api/wallet', '/api/currencies', '/api/exchange-rates'],
+  (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
 
-  next();
-});
+    next();
+  },
+);
 
 // CORS para el frontend autorizado.
 app.use((req, res, next) => {
@@ -52,7 +57,7 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: '10kb' }));
 
-// Solo clasificamos aquí los errores anteriores a las rutas de negocio.
+// Clasifica los errores anteriores a las rutas de negocio.
 const jsonErrorHandler: ErrorRequestHandler = (error: unknown, _req, _res, next) => {
   if (typeof error !== 'object' || error === null) {
     next(error);
@@ -95,7 +100,8 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.use('/api/auth', authRouter);
-
+app.use('/api/wallet', walletRouter);
+app.use('/api/currencies', currenciesRouter);
 app.use('/api/exchange-rates', exchangeRatesRouter);
 
 app.use((_req, res) => {
