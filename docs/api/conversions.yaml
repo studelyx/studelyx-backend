@@ -1,0 +1,176 @@
+openapi: 3.1.0
+
+info:
+  title: Studelyx Conversions
+  version: 0.1.0
+  description: |
+    S1-09: cálculo informativo de equivalencias con las tasas de S1-08.
+    Implementado con pruebas automatizadas y 40 comprobaciones funcionales
+    con PostgreSQL local real. Incluye cálculo con Frankfurter y escenarios
+    de precisión con tasas controladas. La limpieza restauró las 15 tablas.
+    La integración con frontend y la validación del despliegue siguen pendientes.
+    No ejecuta operaciones ni crea una cotización vinculante.
+
+servers:
+  - url: http://localhost:3000/api
+
+tags:
+  - name: Conversions
+    description: Cálculo informativo de equivalencias monetarias.
+
+paths:
+  /conversions:
+    post:
+      tags: [Conversions]
+      summary: Calcular una equivalencia monetaria
+      operationId: previewConversion
+      description: |
+        Requiere Bearer JWT, sesión vigente, cuenta activa y correo verificado.
+        No admite parámetros de consulta. El cuerpo debe ser JSON estricto.
+        Las monedas deben ser diferentes y estar activas.
+
+        amount es un texto decimal positivo, sin espacios, exponentes, signos,
+        separadores de miles ni ceros iniciales innecesarios. Admite hasta doce
+        dígitos enteros y ocho decimales. La respuesta normaliza ambos importes
+        a ocho decimales y conserva la tasa a doce decimales.
+
+        El cálculo emplea precisión decimal local de 50 dígitos y redondea
+        una sola vez el resultado a ocho decimales mediante HALF_UP.
+        Si el resultado redondea a cero o excede Decimal(20,8), responde 422.
+        No sustituye una tasa vencida o ausente por una tasa inventada.
+
+        Puede actualizar la caché de tasas a través de S1-08. No lee ni modifica
+        balances, no exige saldo disponible y no registra movimientos.
+        La equivalencia es informativa; confirmar operaciones pertenece a S2.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConversionRequest'
+      responses:
+        '200':
+          description: Equivalencia informativa calculada.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversionResponse'
+        '400':
+          description: VALIDATION_ERROR o INVALID_JSON.
+          $ref: './openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: './openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: './openapi.yaml#/components/responses/Forbidden'
+        '413':
+          $ref: './openapi.yaml#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: './openapi.yaml#/components/responses/UnsupportedMediaType'
+        '422':
+          description: CONVERSION_AMOUNT_OUT_OF_RANGE o CONVERSION_AMOUNT_TOO_SMALL.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/ErrorResponse'
+        '500':
+          $ref: './openapi.yaml#/components/responses/InternalError'
+        '503':
+          description: CONVERSION_UNAVAILABLE, RATES_UNAVAILABLE o AUTH_UNAVAILABLE.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      $ref: './openapi.yaml#/components/securitySchemes/bearerAuth'
+  schemas:
+    ConversionRequest:
+      type: object
+      additionalProperties: false
+      required: [sourceCurrencyCode, targetCurrencyCode, amount]
+      properties:
+        sourceCurrencyCode:
+          $ref: './openapi.yaml#/components/schemas/CurrencyCode'
+        targetCurrencyCode:
+          description: Debe ser distinta de sourceCurrencyCode.
+          $ref: './openapi.yaml#/components/schemas/CurrencyCode'
+        amount:
+          type: string
+          maxLength: 21
+          pattern: '^(0|[1-9][0-9]{0,11})(\.[0-9]{1,8})?$'
+          not:
+            pattern: '^0(\.0{1,8})?$'
+          example: '10.50'
+    FixedAmount:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,11})\.[0-9]{8}$'
+      not:
+        const: '0.00000000'
+    ConversionResponse:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required:
+            [
+              sourceCurrencyCode,
+              targetCurrencyCode,
+              sourceAmount,
+              convertedAmount,
+              rate,
+              provider,
+              referenceDate,
+              fetchedAt,
+              expiresAt,
+              rounding,
+            ]
+          properties:
+            sourceCurrencyCode:
+              $ref: './openapi.yaml#/components/schemas/CurrencyCode'
+            targetCurrencyCode:
+              $ref: './openapi.yaml#/components/schemas/CurrencyCode'
+            sourceAmount:
+              $ref: '#/components/schemas/FixedAmount'
+            convertedAmount:
+              $ref: '#/components/schemas/FixedAmount'
+            rate:
+              $ref: './exchange-rates.yaml#/components/schemas/ExchangeRate/properties/rate'
+            provider:
+              type: string
+              const: frankfurter
+            referenceDate:
+              type: string
+              format: date
+            fetchedAt:
+              type: string
+              format: date-time
+            expiresAt:
+              type: string
+              format: date-time
+            rounding:
+              type: object
+              additionalProperties: false
+              required: [mode, decimalPlaces]
+              properties:
+                mode:
+                  type: string
+                  const: HALF_UP
+                decimalPlaces:
+                  type: integer
+                  const: 8

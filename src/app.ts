@@ -7,13 +7,14 @@ import {
 } from './modules/auth/auth.errors.js';
 import { authRouter } from './modules/auth/auth.routes.js';
 import { exchangeRatesRouter } from './modules/exchange-rates/exchange-rates.routes.js';
+import { conversionsRouter } from './modules/conversions/conversions.routes.js';
 
 export const app = express();
 
 app.disable('x-powered-by');
 
 // Cubrimos también los errores anteriores al controlador y las solicitudes OPTIONS.
-app.use(['/api/auth', '/api/exchange-rates'], (_req, res, next) => {
+app.use(['/api/auth', '/api/exchange-rates', '/api/conversions'], (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
 
   next();
@@ -97,6 +98,7 @@ app.get('/api/health', (_req, res) => {
 app.use('/api/auth', authRouter);
 
 app.use('/api/exchange-rates', exchangeRatesRouter);
+app.use('/api/conversions', conversionsRouter);
 
 app.use((_req, res) => {
   res.status(404).json({

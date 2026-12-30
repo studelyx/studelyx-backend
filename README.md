@@ -146,6 +146,8 @@ bases de datos compartidas ni credenciales reales de AWS y no realiza despliegue
 | POST   | `/api/auth/refresh`             | Rota el refresh token y renueva el acceso.                      |
 | POST   | `/api/auth/logout`              | Revoca la sesión identificada.                                  |
 | GET    | `/api/auth/me`                  | Consulta los datos del usuario autenticado.                     |
+| GET    | `/api/exchange-rates?base=USD`  | Consulta tasas de referencia entre monedas activas.             |
+| POST   | `/api/conversions`              | Calcula una equivalencia sin modificar saldos.                  |
 
 ## Contrato de la API
 
@@ -295,8 +297,49 @@ No se deben publicar archivos de configuración con credenciales.
 Quedan pendientes la revisión e integración mediante PR,
 la integración con frontend y la validación sobre la infraestructura de despliegue.
 
-El cálculo de importes convertidos corresponde al siguiente módulo, S1-09.
+S1-09 incorpora el cálculo informativo de importes convertidos en una rama dependiente de este módulo.
 Las operaciones que modifican balances corresponden al Sprint 2.
 
 El contrato está en [exchange-rates.yaml](docs/api/exchange-rates.yaml),
 referenciado desde el OpenAPI principal.
+
+## Conversiones informativas: S1-09
+
+`POST /api/conversions` requiere JSON con `sourceCurrencyCode`, `targetCurrencyCode`
+y `amount` como texto decimal positivo. Las monedas deben estar activas y ser distintas.
+No admite parámetros de consulta ni campos adicionales.
+
+- Reutiliza la autenticación y el servicio de tasas S1-08.
+- Admite hasta doce dígitos enteros y ocho decimales en el importe.
+- Calcula con precisión decimal local de 50 dígitos, sin alterar la configuración global.
+- Redondea una sola vez a ocho decimales con HALF_UP.
+- Devuelve importes y tasa como texto, con fuente y fechas.
+- Rechaza resultados que redondeen a cero o excedan Decimal(20,8), mediante HTTP 422.
+- Mantiene Cache-Control: no-store en respuestas y errores.
+- Puede actualizar exclusivamente la caché de tasas; no consulta balances ni exige saldo.
+- No registra operaciones ni crea una cotización vinculante.
+- No requiere nuevas dependencias ni migraciones.
+
+Se incorporaron 67 pruebas: 43 unitarias y 24 HTTP. Estas pruebas simulan
+PostgreSQL y el servicio de tasas; el cálculo decimal, JWT y validación de sesión
+se ejercitan con sus implementaciones existentes.
+
+Además, se aprobaron 40 comprobaciones funcionales con PostgreSQL local real:
+cálculo con Frankfurter, persistencia y renovación de tasas, precisión decimal,
+redondeo, validación y controles de acceso.
+
+Los escenarios de precisión y límites utilizaron tasas controladas almacenadas
+en PostgreSQL real. La limpieza final confirmó que las 15 tablas conservaron
+exactamente su estado inicial y que los balances no fueron modificados.
+
+El script de reproducción está en
+[scripts/verify-conversions-postgres.mjs](scripts/verify-conversions-postgres.mjs).
+Requiere la base aislada de las comprobaciones de tasas, sin usuarios ni tasas
+previas, y ejecutarse desde feature/conversions. Crea y limpia datos sintéticos;
+no debe ejecutarse contra bases compartidas.
+
+Esta rama depende de `feature/exchange-rates` (commit de referencia `e680c2c`).
+El PR de conversiones debe revisarse después del PR de tasas y retargetearse a
+`develop` cuando esa dependencia esté integrada. No se autoriza un merge a `main`.
+
+Contrato: [conversions.yaml](docs/api/conversions.yaml).
