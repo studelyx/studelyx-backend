@@ -1,0 +1,159 @@
+openapi: 3.1.0
+
+info:
+  title: Studelyx Exchange Rates
+  version: 0.1.0
+  description: |
+    Servicio S1-08 implementado con pruebas automatizadas.
+    Se aprobaron 40 comprobaciones funcionales adicionales con PostgreSQL local real.
+    Incluyen conexión real con Frankfurter, persistencia, caché y rollback.
+    Los escenarios de fallos y concurrencia usan respuestas controladas del proveedor.
+    La limpieza final verificó el estado inicial de las 15 tablas.
+    La integración con frontend y la validación del despliegue siguen pendientes.
+    Tasas de referencia de Frankfurter v2 para la billetera educativa.
+    No son cotizaciones de mercado en tiempo real.
+
+servers:
+  - url: http://localhost:3000/api
+
+tags:
+  - name: ExchangeRates
+    description: Tasas de referencia entre las monedas activas del proyecto.
+
+paths:
+  /exchange-rates:
+    get:
+      tags: [ExchangeRates]
+      summary: Consultar tasas de referencia
+      operationId: getExchangeRates
+      x-implementation-status: implemented
+      description: |
+        Requiere una sesión vigente, una cuenta activa y el correo verificado.
+        La moneda base debe estar activa. Devuelve las demás monedas activas,
+        ordenadas por código, sin incluir la propia base.
+        Rechaza parámetros desconocidos o repetidos.
+
+        Cada tasa conserva su fecha de referencia y sus fechas de consulta
+        y vencimiento. Consultar la caché no renueva estas fechas.
+        referenceDate conserva la fecha publicada por el proveedor;
+        fetchedAt no representa la fecha de publicación de la tasa.
+
+        La caché dura como máximo una hora desde fetchedAt. Solo se aceptan
+        fechas de referencia entre el día UTC actual y siete días anteriores.
+        expiresAt tampoco puede superar el momento en que esa fecha deje
+        de cumplir el límite de antigüedad. No se sirven tasas vencidas.
+
+        Si no se pueden obtener todas las tasas requeridas, responde 503
+        sin entregar un conjunto parcial. Si no hay otras monedas activas,
+        responde 200 con rates vacío, sin consultar al proveedor.
+
+        Consultar puede actualizar exclusivamente la caché ExchangeRate.
+        No crea movimientos ni modifica usuarios, billeteras o balances.
+        No admite una URL de proveedor suministrada por el cliente.
+
+        La actualización del conjunto se realiza en una transacción,
+        coordinada mediante un bloqueo por moneda base.
+        Los fallos de bloqueo o transacción responden RATES_UNAVAILABLE.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: base
+          in: query
+          required: true
+          description: Código ISO en mayúsculas de una moneda activa.
+          schema:
+            $ref: './openapi.yaml#/components/schemas/CurrencyCode'
+      responses:
+        '200':
+          description: Tasas vigentes disponibles, o lista vacía sin monedas destino.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExchangeRatesResponse'
+        '400':
+          description: VALIDATION_ERROR por parámetros incorrectos, o INVALID_JSON por cuerpo mal formado.
+          $ref: './openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: './openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: './openapi.yaml#/components/responses/Forbidden'
+        '413':
+          $ref: './openapi.yaml#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: './openapi.yaml#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: './openapi.yaml#/components/responses/InternalError'
+        '503':
+          description: |
+            RATES_UNAVAILABLE si el proveedor falla, los datos son inválidos,
+            incompletos o antiguos, o no se puede acceder a la caché.
+            AUTH_UNAVAILABLE si la configuración JWT es inválida o está ausente.
+            No expone detalles internos ni respuestas privadas del proveedor.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      $ref: './openapi.yaml#/components/securitySchemes/bearerAuth'
+
+  schemas:
+    ExchangeRatesResponse:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [baseCurrencyCode, provider, rates]
+          properties:
+            baseCurrencyCode:
+              $ref: './openapi.yaml#/components/schemas/CurrencyCode'
+            provider:
+              type: string
+              const: frankfurter
+            rates:
+              type: array
+              maxItems: 3
+              description: Una tasa por moneda destino, ordenadas por código.
+              items:
+                $ref: '#/components/schemas/ExchangeRate'
+
+    ExchangeRate:
+      type: object
+      additionalProperties: false
+      required: [quoteCurrencyCode, rate, referenceDate, fetchedAt, expiresAt]
+      properties:
+        quoteCurrencyCode:
+          $ref: './openapi.yaml#/components/schemas/CurrencyCode'
+        rate:
+          type: string
+          pattern: '^(0|[1-9][0-9]{0,11})\.[0-9]{12}$'
+          not:
+            const: '0.000000000000'
+          description: |
+            Unidades de la moneda destino por una unidad de la moneda base.
+            Valor positivo con doce decimales fijos, compatible con Decimal(24,12).
+            No representa un importe convertido ni un saldo.
+            Se normaliza a doce decimales mediante ROUND_HALF_UP.
+        referenceDate:
+          type: string
+          format: date
+          description: Fecha publicada por el proveedor; puede variar entre monedas.
+        fetchedAt:
+          type: string
+          format: date-time
+          description: Instante UTC de obtención de la tasa desde el proveedor.
+        expiresAt:
+          type: string
+          format: date-time
+          description: Límite UTC exclusivo de uso de esta tasa en caché.

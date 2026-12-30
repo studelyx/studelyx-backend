@@ -185,3 +185,118 @@ Auth & Users incluye registro, verificación de correo, recuperación de contras
 de sesiones. Quedan pendientes Google OAuth y las reglas de completitud del perfil.
 Antes del despliegue, valida las cookies y la identificación de IP con los dominios y proxies
 definitivos. El equipo integra los cambios en `develop` mediante pull requests.
+
+## Tasas de cambio: S1-08
+
+Endpoint implementado:
+
+GET /api/exchange-rates?base=USD
+
+Utiliza Frankfurter v2 para consultar tasas de referencia entre
+USD, COP, PEN y ARS. No son cotizaciones de mercado en tiempo real.
+
+### Acceso y respuesta
+
+- Requiere Bearer JWT, sesión vigente, cuenta activa y correo verificado.
+- La moneda base es obligatoria y debe estar activa.
+- Rechaza parámetros desconocidos, repetidos o con estructuras inválidas.
+- Devuelve las demás monedas activas, ordenadas por código.
+- Las tasas se representan como texto con doce decimales.
+- Incluye la fuente y las fechas de referencia, obtención y vencimiento.
+- Todas las respuestas de esta ruta llevan Cache-Control: no-store.
+
+### Proveedor y persistencia
+
+- Utiliza una dirección fija y rechaza redirecciones.
+- Cancela solicitudes al proveedor que superen cinco segundos.
+- Limita el cuerpo de respuesta del proveedor a 64 KiB.
+- Conserva el texto numérico del JSON antes de normalizarlo.
+- Normaliza a doce decimales mediante ROUND_HALF_UP.
+- Reutiliza las tasas vigentes de ExchangeRate.
+- La caché dura como máximo una hora.
+- Admite fechas de referencia de hasta siete días anteriores al día UTC actual.
+- Leer la caché no renueva sus fechas.
+- No devuelve tasas vencidas ni conjuntos incompletos.
+- Guarda las actualizaciones dentro de una transacción.
+- Comparte solicitudes de una misma base dentro del proceso.
+- Utiliza bloqueos de PostgreSQL para coordinar procesos distintos.
+- La llamada al proveedor ocurre dentro de la transacción de actualización.
+- Mantiene un bloqueo compartido sobre las monedas activas consultadas.
+- Limita la espera de bloqueos a seis segundos y la transacción a quince segundos.
+- No modifica usuarios, billeteras, balances ni movimientos.
+
+### Pruebas automatizadas
+
+Se incorporaron 99 pruebas:
+
+- Proveedor: 39 pruebas unitarias.
+- Servicio y persistencia: 26 pruebas unitarias.
+- Ruta HTTP: 34 pruebas.
+
+Estas pruebas simulan el proveedor y PostgreSQL.
+Las pruebas HTTP usan el JWT y la validación de sesión existentes.
+
+La suite de esta rama pasó con 806 pruebas en 19 archivos,
+partiendo de develop en el commit 12c0ddf.
+También pasaron la revisión de tipos, la compilación y la validación de OpenAPI.
+
+### Comprobaciones con servicios reales
+
+Se aprobaron 40 comprobaciones funcionales adicionales en PostgreSQL 16.14,
+utilizando una base local temporal y aislada.
+
+Se verificaron:
+
+- Consulta real de Frankfurter desde el cliente Node.
+- Persistencia y reutilización de tasas sin repetir la consulta externa.
+- Respuesta HTTP autenticada con PostgreSQL real.
+- Conservación exacta de los valores extremos de Decimal(24,12).
+- Exclusión de monedas inactivas.
+- Rollback completo ante un fallo deliberado de escritura.
+- Coordinación de solicitudes dentro de un proceso y entre dos procesos independientes.
+- Límite de espera por bloqueo y recuperación posterior.
+- Rechazo de cuentas inactivas y sesiones revocadas.
+
+Los escenarios de fallos, precisión extrema y concurrencia utilizaron
+respuestas controladas del proveedor con PostgreSQL real.
+
+La limpieza final confirmó que las 15 tablas conservaron exactamente
+su estado inicial y que la función auxiliar de fallo fue eliminada.
+La instancia temporal se apagó después de finalizar las comprobaciones.
+
+Estas 40 comprobaciones son adicionales a la suite de Vitest.
+
+### Reproducción de las comprobaciones funcionales
+
+El script está en
+[scripts/verify-exchange-rates-postgres.mjs](scripts/verify-exchange-rates-postgres.mjs).
+
+Su ejecución es manual y requiere:
+
+- Node.js 24 y las dependencias del proyecto instaladas.
+- Ejecutarlo desde studelyx-backend, en la rama feature/exchange-rates.
+- Una base local aislada llamada studelyx_rates_test en 127.0.0.1:55433.
+- El rol studelyx_rates_test_user sin privilegios de administrador.
+- DATABASE_URL y DIRECT_URL apuntando a esa misma base, sin parámetros adicionales.
+- NODE_ENV=test e INITIAL_USD_BALANCE=100.00.
+- Las cinco migraciones aplicadas y las cuatro monedas activas cargadas.
+- Ausencia inicial de usuarios, sesiones, contadores de autenticación y tasas.
+- Conectividad con Frankfurter y PostgreSQL configurado en UTC.
+
+El script crea una cuenta, una sesión y datos auxiliares de prueba.
+También crea temporalmente una función y un trigger para comprobar el rollback.
+Al finalizar, elimina sus datos de prueba y verifica el estado inicial.
+
+No forma parte de npm test ni debe ejecutarse contra bases compartidas.
+No se deben publicar archivos de configuración con credenciales.
+
+### Alcance pendiente
+
+Quedan pendientes la revisión e integración mediante PR,
+la integración con frontend y la validación sobre la infraestructura de despliegue.
+
+El cálculo de importes convertidos corresponde al siguiente módulo, S1-09.
+Las operaciones que modifican balances corresponden al Sprint 2.
+
+El contrato está en [exchange-rates.yaml](docs/api/exchange-rates.yaml),
+referenciado desde el OpenAPI principal.

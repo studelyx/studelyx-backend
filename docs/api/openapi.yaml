@@ -35,8 +35,12 @@ tags:
     description: Estado del servicio
   - name: Auth
     description: Autenticación y gestión de sesiones
+  - name: ExchangeRates
+    description: Tasas de referencia entre las monedas activas del proyecto.
 
 paths:
+  /exchange-rates:
+    $ref: './exchange-rates.yaml#/paths/~1exchange-rates'
   /health:
     get:
       tags: [Health]
