@@ -146,6 +146,7 @@ bases de datos compartidas ni credenciales reales de AWS y no realiza despliegue
 | POST   | `/api/auth/refresh`             | Rota el refresh token y renueva el acceso.                      |
 | POST   | `/api/auth/logout`              | Revoca la sesión identificada.                                  |
 | GET    | `/api/auth/me`                  | Consulta los datos del usuario autenticado.                     |
+| POST   | `/api/chat/messages`            | Envía un mensaje al asistente educativo, si está habilitado.    |
 
 ## Contrato de la API
 
@@ -185,3 +186,99 @@ Auth & Users incluye registro, verificación de correo, recuperación de contras
 de sesiones. Quedan pendientes Google OAuth y las reglas de completitud del perfil.
 Antes del despliegue, valida las cookies y la identificación de IP con los dominios y proxies
 definitivos. El equipo integra los cambios en `develop` mediante pull requests.
+
+## Studelyx AI: S1-06 y contrato de integración S1-07
+
+`POST /api/chat/messages` requiere JSON con `message` y, opcionalmente, `history`.
+Reutiliza Bearer JWT, sesión vigente, cuenta activa y correo verificado.
+
+### Alcance y límites
+
+- Asistente educativo en español sobre monedas y uso general de Studelyx.
+- El prompt no le atribuye tasas actuales, saldos ni acceso a operaciones.
+- No dispone de herramientas, acceso a billeteras ni consultas de datos personales.
+- El frontend envía el historial de esta conversación; el servidor no guarda mensajes.
+- Normaliza texto a NFC y recorta espacios exteriores.
+- Admite mil caracteres Unicode por mensaje y hasta tres pares user/assistant.
+- Rechaza campos extra, roles system y parámetros de consulta.
+- Aplica además el límite global de cuerpo JSON de 10 KiB.
+- Devuelve reply como texto, junto con provider y model.
+- Mantiene Cache-Control: no-store y no modifica cookies.
+
+### Proveedor y configuración
+
+Se propone Gemini API, inicialmente con `gemini-3.5-flash-lite` como modelo configurable.
+No requiere nuevas dependencias. Usa una dirección fija, la clave en cabecera,
+ninguna herramienta, ningún reintento automático y una espera máxima de diez segundos.
+Solicita un candidato y hasta 1024 tokens de salida; limita el cuerpo de respuesta a 64 KiB.
+Descarta segmentos marcados como internos y rechaza respuestas vacías o incompletas.
+
+Variables locales:
+
+| Variable        | Uso                                                                                    |
+| --------------- | -------------------------------------------------------------------------------------- |
+| AI_CHAT_ENABLED | Solo el valor true habilita el chat; permanece desactivado por defecto.                |
+| GEMINI_API_KEY  | Clave privada de Gemini, exclusivamente en el servidor.                                |
+| GEMINI_MODEL    | Modelo disponible en la cuenta del equipo; la plantilla propone gemini-3.5-flash-lite. |
+
+El chat devuelve CHAT_UNAVAILABLE si está desactivado o la configuración es inválida.
+No se deben compartir archivos .env ni claves. Este cambio solo actualiza la plantilla.
+La selección del modelo no acredita que la cuenta tenga acceso o cuota disponible.
+
+El mensaje y el historial proporcionados se envían a Google si el chat está habilitado.
+No se añaden automáticamente datos de cuenta, balances, contraseñas ni tokens.
+No deben utilizarse datos privados en pruebas. El frontend debe informar del uso de
+un proveedor externo y del alcance educativo antes de activar la conversación.
+Según el nivel contratado, Google puede utilizar el contenido para mejorar sus productos;
+confirmar las condiciones vigentes antes de habilitarlo para usuarios.
+
+Referencias oficiales:
+
+- [Modelos](https://ai.google.dev/gemini-api/docs/models).
+- [Generación de contenido](https://ai.google.dev/api/generate-content).
+- [Condiciones de niveles y precios](https://ai.google.dev/gemini-api/docs/pricing).
+
+### Control persistente de uso
+
+Se añade únicamente la política chatUser: diez mensajes por minuto y usuario,
+reutilizando AuthRateLimit y su clave HMAC. No se cambian los límites de autenticación
+existentes ni se necesitan migraciones. No se almacena el identificador en claro.
+El intento consumido no se devuelve si el proveedor falla. El exceso responde 429
+con Retry-After; si PostgreSQL no puede aplicar el límite, no se llama al modelo.
+Este límite no sustituye un presupuesto o una cuota global configurada en el proveedor.
+
+### Integración con frontend
+
+- Usar el cliente HTTP existente y el access token de la sesión.
+- Enviar solo message e history, sin userId, claves, modelo ni instrucciones del sistema.
+- Mantener el historial separado por sesión y limpiarlo al cerrar sesión.
+- Mostrar reply como texto escapado; no insertar HTML del modelo.
+- Gestionar 401/403 con el flujo de sesión existente.
+- Respetar Retry-After ante 429 y no reintentar automáticamente llamadas al modelo.
+- Mostrar 422 como una respuesta no generada y 503 como indisponibilidad temporal.
+- No presentar texto del modelo como una tasa verificada o una operación ejecutada.
+
+### Validación y pendientes
+
+Se incorporaron 96 pruebas automatizadas en cinco archivos: contrato/configuración,
+proveedor, servicio, política de uso y HTTP. Usan proveedor y PostgreSQL simulados.
+Además, se aprobaron 31 comprobaciones funcionales con PostgreSQL 16.14 local
+y una respuesta controlada de Gemini.
+
+Se verificaron autenticación, cuota persistente, reinicio de ventana,
+coordinación entre dos procesos, controles de acceso y manejo de errores.
+La limpieza final confirmó que las 15 tablas conservaron su estado inicial.
+
+Script: [verify-chat-postgres.mjs](scripts/verify-chat-postgres.mjs).
+Requiere la base aislada de pruebas, inicialmente sin usuarios, sesiones,
+contadores ni tasas, y ejecutarse desde feature/studelyx-ai.
+
+No se utilizó una clave real ni se transmitieron mensajes a Gemini.
+La generación real con Gemini, la evaluación de calidad y el recorrido
+en navegador siguen pendientes.
+
+Las instrucciones del modelo no garantizan exactitud ni resistencia absoluta
+a instrucciones maliciosas; la ausencia de herramientas limita su capacidad de actuar.
+
+Esta rama parte de develop en 12c0ddf y es independiente de Wallet, tasas y conversiones.
+El contrato está en [chat.yaml](docs/api/chat.yaml).
