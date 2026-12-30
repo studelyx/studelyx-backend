@@ -1,0 +1,170 @@
+openapi: 3.1.0
+
+info:
+  title: Studelyx AI
+  version: 0.1.0
+  description: |
+    Asistente educativo de S1-06 y contrato de integración para S1-07.
+    Implementado con 96 pruebas automatizadas con servicios simulados.
+    Se aprobaron además 31 comprobaciones con PostgreSQL local real
+    y proveedor controlado, con restauración del estado inicial de las 15 tablas.
+    La generación real con Gemini y el recorrido en navegador siguen pendientes.
+    El asistente permanece desactivado hasta configurar y habilitar su proveedor.
+
+servers:
+  - url: http://localhost:3000/api
+
+tags:
+  - name: Chat
+    description: Asistente educativo sobre monedas y uso general de Studelyx.
+
+paths:
+  /chat/messages:
+    post:
+      tags: [Chat]
+      summary: Enviar un mensaje al asistente educativo
+      operationId: sendChatMessage
+      description: |
+        Requiere Bearer JWT, sesión vigente, cuenta activa y correo verificado.
+        Solo admite JSON y no admite parámetros de consulta ni campos adicionales.
+        La autenticación precede a la validación de negocio. Los errores del
+        analizador JSON global se producen antes de llegar al controlador.
+
+        El texto se normaliza a NFC y se recortan espacios exteriores.
+        El mensaje admite entre uno y mil caracteres Unicode tras normalización.
+        history admite cero, dos, cuatro o seis mensajes, alternando user y
+        assistant y comenzando por user. Cada contenido tiene el mismo límite.
+        El límite global del cuerpo JSON de 10 KiB también se aplica.
+
+        El servidor no guarda mensajes ni historial. El mensaje y el historial
+        proporcionados se envían a Gemini cuando el proveedor está habilitado.
+        No se añaden automáticamente datos de la cuenta, balances, tokens o claves.
+        No envíes información privada en el contenido. El frontend debe informar
+        de este envío a terceros antes de habilitar el uso del asistente.
+
+        Aplica diez mensajes por minuto y usuario mediante el limitador persistente
+        existente. Los fallos del proveedor también consumen el intento.
+        Un límite excedido devuelve 429 y Retry-After; si no se puede aplicar el
+        límite, no se llama al proveedor. Un chat desactivado o mal configurado
+        devuelve 503 sin consumir cuota de chat.
+
+        La llamada externa tiene un límite de diez segundos, un candidato,
+        1024 tokens de salida y ningún reintento automático. No dispone de
+        herramientas, consultas a tasas vigentes ni acciones sobre billeteras.
+        Las instrucciones del modelo orientan su alcance; no garantizan exactitud
+        absoluta ni eliminan por sí solas el riesgo de instrucciones maliciosas.
+        El frontend debe representar reply como texto, nunca como HTML sin sanear.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+      responses:
+        '200':
+          description: Respuesta textual educativa generada.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatResponse'
+        '400':
+          $ref: './openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: './openapi.yaml#/components/responses/Unauthorized'
+        '403':
+          $ref: './openapi.yaml#/components/responses/Forbidden'
+        '413':
+          $ref: './openapi.yaml#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: './openapi.yaml#/components/responses/UnsupportedMediaType'
+        '422':
+          description: CHAT_RESPONSE_BLOCKED por una respuesta filtrada por el proveedor.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/ErrorResponse'
+        '429':
+          description: RATE_LIMIT_EXCEEDED para diez mensajes por minuto y usuario.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+            Retry-After:
+              $ref: './openapi.yaml#/components/headers/RetryAfter'
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/ErrorResponse'
+        '500':
+          $ref: './openapi.yaml#/components/responses/InternalError'
+        '503':
+          description: CHAT_UNAVAILABLE o AUTH_UNAVAILABLE; no expone detalles privados.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      $ref: './openapi.yaml#/components/securitySchemes/bearerAuth'
+  schemas:
+    MessageText:
+      type: string
+      minLength: 1
+      maxLength: 1000
+      description: Texto normalizado a NFC, sin espacios exteriores ni controles no permitidos.
+    ChatRequest:
+      type: object
+      additionalProperties: false
+      required: [message]
+      properties:
+        message:
+          $ref: '#/components/schemas/MessageText'
+        history:
+          type: array
+          maxItems: 6
+          default: []
+          description: Pares completos user/assistant, hasta tres pares. No admite roles system.
+          items:
+            type: object
+            additionalProperties: false
+            required: [role, content]
+            properties:
+              role:
+                type: string
+                enum: [user, assistant]
+              content:
+                $ref: '#/components/schemas/MessageText'
+    ChatResponse:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required: [reply, provider, model]
+          properties:
+            reply:
+              type: string
+              minLength: 1
+              maxLength: 4000
+              description: Texto para mostrar escapado; no contiene segmentos internos marcados por el proveedor.
+            provider:
+              type: string
+              const: gemini
+            model:
+              type: string
+              maxLength: 80
+              description: Modelo configurado en el servidor; no es seleccionable por el cliente.

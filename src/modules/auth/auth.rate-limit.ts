@@ -5,6 +5,11 @@ import { readAuthRateLimitSecret } from '../../config/service-env.js';
 import { AuthError } from './auth.errors.js';
 
 const AUTH_RATE_LIMIT_POLICIES = {
+  chatUser: {
+    limit: 10,
+    windowSeconds: 60,
+    identifierCount: 1,
+  },
   loginIp: {
     limit: 100,
     windowSeconds: 900,

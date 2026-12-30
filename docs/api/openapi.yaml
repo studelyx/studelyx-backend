@@ -36,7 +36,12 @@ tags:
   - name: Auth
     description: Autenticación y gestión de sesiones
 
+  - name: Chat
+    description: Asistente educativo de Studelyx.
+
 paths:
+  /chat/messages:
+    $ref: './chat.yaml#/paths/~1chat~1messages'
   /health:
     get:
       tags: [Health]
