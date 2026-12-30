@@ -38,7 +38,12 @@ tags:
   - name: ExchangeRates
     description: Tasas de referencia entre las monedas activas del proyecto.
 
+  - name: Conversions
+    description: Cálculo informativo de equivalencias monetarias.
+
 paths:
+  /conversions:
+    $ref: './conversions.yaml#/paths/~1conversions'
   /exchange-rates:
     $ref: './exchange-rates.yaml#/paths/~1exchange-rates'
   /health:

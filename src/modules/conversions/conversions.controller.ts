@@ -1,0 +1,20 @@
+import type { RequestHandler } from 'express';
+import { RequestValidationError, unsupportedMediaType } from '../auth/auth.errors.js';
+import { previewConversion } from './conversions.service.js';
+
+export const previewConversionController: RequestHandler = async (req, res, next) => {
+  try {
+    const hasBody =
+      req.headers['transfer-encoding'] !== undefined ||
+      Number(req.headers['content-length'] ?? 0) > 0;
+    if (hasBody && !req.is('application/json')) throw unsupportedMediaType();
+    if (Object.keys(req.query).length)
+      throw new RequestValidationError([
+        { field: 'query', message: 'Esta operación no admite parámetros de consulta.' },
+      ]);
+    const data = await previewConversion(req.body);
+    res.status(200).json({ data });
+  } catch (error) {
+    next(error);
+  }
+};
