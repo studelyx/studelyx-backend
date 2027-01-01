@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fork, spawnSync } from 'node:child_process';
 
 const project = realpathSync(process.cwd());
+const migrations = [
+  '20261218021533_init',
+  '20261219040000_add_transaction_enums',
+  '20261219050000_wallet_features_and_integrity',
+  '20261221160000_auth_sessions_and_password_reset',
+  '20261224200000_add_auth_rate_limit',
+];
+const workerArg = '--studelyx-f9-worker';
+const workerTokenName = 'STUDELYX_F9_WORKER_TOKEN';
 const codes = ['ARS', 'COP', 'PEN', 'USD'];
 const tables = [
   'AuthRateLimit',
@@ -26,9 +35,54 @@ const tables = [
   '_prisma_migrations',
 ].sort();
 const imported = (path) => import(pathToFileURL(join(project, path)).href);
-const require = createRequire(join(project, 'package.json'));
-const { Pool } = require('pg');
-const request = require('supertest');
+
+function parseMode(argv) {
+  if (argv.length !== 3) {
+    throw new Error('Invocación inválida: usa exactamente --check-only, --run-local o --run-live.');
+  }
+
+  const mode = argv[2];
+  if (!['--check-only', '--run-local', '--run-live'].includes(mode)) {
+    throw new Error('Modo desconocido o combinación inválida.');
+  }
+
+  return mode;
+}
+
+function inspectFiles() {
+  assert.equal(
+    JSON.parse(readFileSync(join(project, 'package.json'), 'utf8')).name,
+    'studelyx-backend',
+  );
+
+  const folders = readdirSync(join(project, 'prisma/migrations'), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+
+  assert.equal(folders.join(), migrations.join());
+
+  for (const name of migrations) {
+    const path = `prisma/migrations/${name}/migration.sql`;
+    const source = readFileSync(join(project, path), 'utf8').replaceAll('\r\n', '\n');
+    const git = spawnSync('git', ['show', `HEAD:${path}`], {
+      cwd: project,
+      encoding: 'utf8',
+    });
+    assert.equal(git.status, 0);
+    assert.equal(source, git.stdout.replaceAll('\r\n', '\n'));
+  }
+}
+
+function migrationHashes() {
+  return migrations.map((name) => {
+    const path = `prisma/migrations/${name}/migration.sql`;
+    const source = readFileSync(join(project, path), 'utf8').replaceAll('\r\n', '\n');
+    const lfHash = createHash('sha256').update(source).digest('hex');
+    const crlfHash = createHash('sha256').update(source.replaceAll('\n', '\r\n')).digest('hex');
+    return [lfHash, crlfHash];
+  });
+}
 
 function guard() {
   assert.equal(
@@ -38,6 +92,10 @@ function guard() {
   assert.equal(process.env.NODE_ENV, 'test');
   assert.equal(process.env.INITIAL_USD_BALANCE, '100.00');
   assert.equal(process.env.DATABASE_URL, process.env.DIRECT_URL);
+  assert.equal(process.env.AWS_EC2_METADATA_DISABLED, 'true');
+  assert.equal(process.env.DOTENV_CONFIG_QUIET, 'true');
+  assert.ok(process.env.DOTENV_CONFIG_PATH);
+  assert.equal(existsSync(process.env.DOTENV_CONFIG_PATH), false);
   const url = new URL(process.env.DATABASE_URL);
   assert.equal(url.protocol, 'postgresql:');
   assert.equal(url.hostname, '127.0.0.1');
@@ -50,6 +108,109 @@ function guard() {
   const branch = spawnSync('git', ['branch', '--show-current'], { cwd: project, encoding: 'utf8' });
   assert.equal(branch.status, 0);
   assert.equal(branch.stdout.trim(), 'feature/exchange-rates');
+  const envSource = readFileSync(join(project, 'src/config/env.ts'), 'utf8');
+  for (const declaration of ['NODE_ENV:', 'PORT:', 'FRONTEND_URL:', 'DATABASE_URL:']) {
+    assert.ok(envSource.includes(declaration), `env.ts no declara ${declaration}`);
+  }
+  for (const required of ['DATABASE_URL', 'DIRECT_URL', 'NODE_ENV', 'PORT', 'FRONTEND_URL']) {
+    assert.ok(process.env[required], `worker sin variable necesaria ${required}`);
+  }
+}
+
+function configure() {
+  const password = process.env.RATES_TEST_PASSWORD;
+  assert.match(password ?? '', /^[a-f0-9]{64}$/);
+  assert.equal(process.env.NODE_ENV, 'test');
+
+  for (const key of Object.keys(process.env)) {
+    if (
+      /^(PG|PG[A-Z_]*|DOTENV_|AWS_|SES_|JWT_|AUTH_|DATABASE_URL$|DIRECT_URL$|RATES_TEST_PASSWORD$)/i.test(
+        key,
+      )
+    ) {
+      delete process.env[key];
+    }
+  }
+
+  const url =
+    'postgresql://studelyx_rates_test_user:' + password + '@127.0.0.1:55433/studelyx_rates_test';
+  const emptyPath = join(project, `.env.rates-absent-${randomBytes(8).toString('hex')}`);
+  assert.equal(existsSync(emptyPath), false);
+
+  Object.assign(process.env, {
+    DOTENV_CONFIG_PATH: emptyPath,
+    DOTENV_CONFIG_QUIET: 'true',
+    DATABASE_URL: url,
+    DIRECT_URL: url,
+    NODE_ENV: 'test',
+    INITIAL_USD_BALANCE: '100.00',
+    FRONTEND_URL: 'http://localhost:5173',
+    PORT: '3000',
+    TZ: 'UTC',
+    JWT_ACCESS_SECRET: randomBytes(48).toString('hex'),
+    AUTH_RATE_LIMIT_SECRET: randomBytes(32).toString('hex'),
+    AWS_EC2_METADATA_DISABLED: 'true',
+  });
+
+  return url;
+}
+
+function installLocalFetchGuard() {
+  let attempts = 0;
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input) => {
+    attempts++;
+    let url;
+
+    try {
+      url = new URL(String(input));
+    } catch {
+      throw new Error('Llamada externa sintética rechazada');
+    }
+
+    if (url.origin !== 'https://api.frankfurter.dev' || url.pathname !== '/v2/rates') {
+      throw new Error('Destino externo no autorizado');
+    }
+
+    const base = url.searchParams.get('base');
+    const quotes = (url.searchParams.get('quotes') ?? '').split(',').filter(Boolean);
+    const values = { ARS: '1500', COP: '4000', PEN: '3.75', USD: '1' };
+
+    if (
+      !['USD', 'PEN', 'COP', 'ARS'].includes(base ?? '') ||
+      quotes.length === 0 ||
+      quotes.some((quote) => !['USD', 'PEN', 'COP', 'ARS'].includes(quote) || quote === base) ||
+      new Set(quotes).size !== quotes.length
+    ) {
+      throw new Error('Consulta sintética inválida');
+    }
+
+    const date = new Date().toISOString().slice(0, 10);
+    return new Response(
+      JSON.stringify(
+        quotes.map((quote) => ({
+          base,
+          quote,
+          date,
+          rate: Number(values[quote]),
+        })),
+      ),
+      {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      },
+    );
+  };
+
+  return {
+    get attempts() {
+      return attempts;
+    },
+    restore() {
+      globalThis.fetch = originalFetch;
+    },
+  };
 }
 
 function sample(quotes, time = new Date(), values = {}) {
@@ -63,19 +224,50 @@ function sample(quotes, time = new Date(), values = {}) {
   }));
 }
 
-async function identity(pool) {
+async function identity(pool, prisma) {
   const {
     rows: [row],
   } = await pool.query(`SELECT current_database() AS db, current_user AS role,
-    host(inet_server_addr()) AS host, inet_server_port() AS port, current_setting('TimeZone') AS timezone,
-    rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls FROM pg_roles WHERE rolname=current_user`);
+    session_user AS session_role, host(inet_server_addr()) AS host,
+    inet_server_port() AS port, current_setting('TimeZone') AS timezone,
+    current_schema() AS schema_name, current_setting('search_path') AS search_path,
+    pg_is_in_recovery() AS recovery,
+    rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
+    FROM pg_roles WHERE rolname=current_user`);
   assert.equal(row.db, 'studelyx_rates_test');
   assert.equal(row.role, 'studelyx_rates_test_user');
+  assert.equal(row.session_role, row.role);
   assert.equal(row.host, '127.0.0.1');
   assert.equal(row.port, 55433);
   assert.equal(row.timezone, 'UTC');
+  assert.equal(row.schema_name, 'public');
+  assert.match(row.search_path, /public/);
+  assert.equal(row.recovery, false);
   for (const key of ['rolsuper', 'rolcreatedb', 'rolcreaterole', 'rolreplication', 'rolbypassrls'])
     assert.equal(row[key], false);
+
+  const [prismaRow] = await prisma.$queryRaw`
+    SELECT
+      current_database() AS db,
+      current_user::text AS role,
+      session_user::text AS session_role,
+      host(inet_server_addr()) AS host,
+      inet_server_port() AS port,
+      current_setting('TimeZone') AS timezone,
+      current_schema()::text AS schema_name,
+      current_setting('search_path') AS search_path,
+      pg_is_in_recovery() AS recovery
+  `;
+
+  assert.equal(prismaRow.db, row.db);
+  assert.equal(prismaRow.role, row.role);
+  assert.equal(prismaRow.session_role, row.session_role);
+  assert.equal(prismaRow.host, row.host);
+  assert.equal(prismaRow.port, row.port);
+  assert.equal(prismaRow.timezone, row.timezone);
+  assert.equal(prismaRow.schema_name, row.schema_name);
+  assert.equal(prismaRow.search_path, row.search_path);
+  assert.equal(prismaRow.recovery, row.recovery);
 }
 
 async function snapshot(pool) {
@@ -92,16 +284,31 @@ async function snapshot(pool) {
 }
 
 async function worker() {
+  if (
+    process.argv[2] !== workerArg ||
+    !process.connected ||
+    !process.send ||
+    process.ppid <= 1 ||
+    !process.env[workerTokenName]
+  ) {
+    throw new Error('Invocación manual de worker rechazada.');
+  }
+
   guard();
+  const fetchGuard = installLocalFetchGuard();
+  const require = createRequire(join(project, 'package.json'));
+  const { Pool } = require('pg');
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
   const { prisma } = await imported('src/config/database.ts');
   try {
-    await identity(pool);
+    await identity(pool, prisma);
     const go = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Sin coordinación')), 15000);
       process.once('message', (message) => {
         clearTimeout(timer);
-        message === 'go' ? resolve() : reject(new Error('Mensaje incorrecto'));
+        message?.type === 'go' && message?.token === process.env[workerTokenName]
+          ? resolve()
+          : reject(new Error('Mensaje incorrecto'));
       });
     });
     process.send({ type: 'ready' });
@@ -123,11 +330,19 @@ async function worker() {
   } finally {
     await prisma.$disconnect();
     await pool.end();
+    fetchGuard.restore();
   }
 }
 
 async function main() {
+  const password = process.env.RATES_TEST_PASSWORD;
+  assert.match(password ?? '', /^[a-f0-9]{64}$/);
+  configure();
+  const fetchGuard = installLocalFetchGuard();
   guard();
+  const require = createRequire(join(project, 'package.json'));
+  const { Pool } = require('pg');
+  const request = require('supertest');
   const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
     max: 3,
@@ -136,9 +351,6 @@ async function main() {
   const { prisma } = await imported('src/config/database.ts');
   const { createExchangeRatesService, getExchangeRates } = await imported(
     'src/modules/exchange-rates/exchange-rates.service.ts',
-  );
-  const { createFrankfurterClient } = await imported(
-    'src/modules/exchange-rates/exchange-rates.provider.ts',
   );
   const { registerUser } = await imported('src/modules/auth/auth.register.ts');
   const { createAuthSession } = await imported('src/modules/auth/auth.session.ts');
@@ -157,6 +369,7 @@ async function main() {
   let failed = false;
   let current = 'preparación';
   let fixtureOwnership = false;
+  const workerToken = randomBytes(32).toString('hex');
   const children = new Set();
 
   const check = (label, condition) => {
@@ -196,7 +409,7 @@ async function main() {
 
   try {
     current = 'confirmar identidad y esquema';
-    await identity(pool);
+    await identity(pool, prisma);
     check('Destino local y rol restringido confirmados', true);
     const actualTables = (
       await pool.query(
@@ -204,10 +417,25 @@ async function main() {
       )
     ).rows.map((row) => row.tablename);
     check('Las 15 tablas esperadas están presentes', equal(actualTables, tables));
-    const migrations = await pool.query(
+    const migrationHistory = await pool.query(
       `SELECT count(*)::integer AS count FROM "_prisma_migrations" WHERE "finished_at" IS NOT NULL AND "rolled_back_at" IS NULL`,
     );
-    check('Las cinco migraciones están aplicadas', migrations.rows[0].count === 5);
+    check('Las cinco migraciones están aplicadas', migrationHistory.rows[0].count === 5);
+    const history = await pool.query(
+      `SELECT migration_name AS name, checksum, finished_at IS NOT NULL AS done,
+              rolled_back_at IS NULL AS valid, applied_steps_count AS steps
+       FROM "_prisma_migrations" ORDER BY migration_name`,
+    );
+    const hashes = migrationHashes();
+    for (let i = 0; i < migrations.length; i++) {
+      const row = history.rows[i];
+      assert.equal(row.name, migrations[i]);
+      assert.equal(row.done, true);
+      assert.equal(row.valid, true);
+      assert.ok(row.steps > 0);
+      assert.ok(hashes[i].includes(row.checksum));
+    }
+    check('Historial completo, finalización y checksum de las cinco migraciones', true);
     for (const table of ['User', 'AuthSession', 'AuthRateLimit', 'ExchangeRate']) {
       const count = await pool.query(`SELECT count(*)::integer AS count FROM "${table}"`);
       assert.equal(count.rows[0].count, 0);
@@ -220,6 +448,12 @@ async function main() {
         codes,
       ) && originalCurrencies.every((row) => row.active),
     );
+    for (const table of tables) {
+      const count = await pool.query(`SELECT count(*)::integer AS count FROM public."${table}"`);
+      const expected = table === 'Currency' ? 4 : table === '_prisma_migrations' ? 5 : 0;
+      assert.equal(count.rows[0].count, expected);
+    }
+    check('Base sin datos previos: solo monedas y las cinco migraciones', true);
     initial = await snapshot(pool);
     fixtureOwnership = true;
 
@@ -257,22 +491,21 @@ async function main() {
     );
     const fixtureState = await snapshot(pool);
 
-    current = 'consultar y persistir Frankfurter real';
-    let realCalls = 0;
-    const realClient = createFrankfurterClient();
-    const realService = createExchangeRatesService({
-      fetchRates: async (...args) => {
-        realCalls++;
-        return realClient.fetchRates(...args);
+    current = 'consultar y persistir tasas deterministas';
+    let concurrentCalls = 0;
+    const localService = createExchangeRatesService({
+      fetchRates: async (_base, quotes) => {
+        concurrentCalls++;
+        return sample(quotes);
       },
     });
-    const live = await realService.getExchangeRates('USD');
+    const live = await localService.getExchangeRates('USD');
     check(
-      'Node y PostgreSQL reciben tres tasas reales de Frankfurter',
-      live.rates.length === 3 && realCalls === 1,
+      'Modo local: Node y PostgreSQL reciben tres tasas deterministas',
+      live.rates.length === 3 && concurrentCalls === 1,
     );
     check(
-      'Tasas reales positivas con doce decimales y fuente identificada',
+      'Tasas locales positivas con doce decimales y fuente identificada',
       live.provider === 'frankfurter' &&
         live.rates.every((row) => /^\d+\.\d{12}$/.test(row.rate) && Number(row.rate) > 0),
     );
@@ -286,13 +519,23 @@ async function main() {
           ),
         ).size === 3,
     );
-    const cached = await realService.getExchangeRates('USD');
-    check('La caché evita una segunda consulta externa', realCalls === 1 && equal(cached, live));
+    const cached = await localService.getExchangeRates('USD');
+    check(
+      'La caché evita una segunda consulta externa',
+      concurrentCalls === 1 && equal(cached, live),
+    );
     check('Leer la caché no cambia filas ni fechas', equal(await rateRows(), persisted));
+    const attemptsBeforeFetch = fetchGuard.attempts;
+    await expire();
+    const throughProvider = await getExchangeRates('USD');
+    check(
+      'Llamada al servicio singleton ejecuta fetch sintético',
+      throughProvider.rates.length === 3 && fetchGuard.attempts === attemptsBeforeFetch + 1,
+    );
     const publicResponse = await authenticated();
     check(
       'Ruta HTTP real autenticada devuelve las tasas persistidas',
-      publicResponse.status === 200 && equal(publicResponse.body.data, live),
+      publicResponse.status === 200 && equal(publicResponse.body.data, throughProvider),
     );
     check(
       'HTTP mantiene no-store y no cambia cookies',
@@ -319,6 +562,15 @@ async function main() {
       'HTTP sin Bearer devuelve 401',
       anonymous.status === 401 && anonymous.headers['cache-control'] === 'no-store',
     );
+    await pool.query(`UPDATE "User" SET "isActive"=false WHERE "id"=$1`, [userId]);
+    const forbidden = await authenticated();
+    check(
+      'HTTP devuelve 403 ante una cuenta desactivada',
+      forbidden.status === 403 &&
+        forbidden.body.error.code === 'ACCOUNT_DISABLED' &&
+        forbidden.headers['cache-control'] === 'no-store',
+    );
+    await pool.query(`UPDATE "User" SET "isActive"=true WHERE "id"=$1`, [userId]);
 
     current = 'rollback ante fallo de escritura real';
     await expire();
@@ -356,6 +608,28 @@ async function main() {
     check(
       'El fallo HTTP también revierte el conjunto completo',
       equal(await rateRows(), beforeFailure),
+    );
+    await dropFailure();
+
+    current = 'rollback ante fallo en la tercera escritura';
+    const beforeThird = await rateRows();
+    await pool.query(`CREATE FUNCTION "${fn}"() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF NEW."baseCurrencyCode"='USD' AND NEW."quoteCurrencyCode"='PEN' THEN
+        RAISE EXCEPTION 'Fallo sintético de tercera escritura';
+      END IF; RETURN NEW; END $$`);
+    functionCreated = true;
+    await pool.query(
+      `CREATE TRIGGER "${trigger}" BEFORE INSERT OR UPDATE ON "ExchangeRate" FOR EACH ROW EXECUTE FUNCTION "${fn}"()`,
+    );
+    triggerCreated = true;
+    await assert.rejects(synthetic.getExchangeRates('USD'), {
+      code: 'RATES_UNAVAILABLE',
+      status: 503,
+    });
+    check('La tercera escritura deliberada devuelve error controlado', true);
+    check(
+      'Rollback real: la tercera escritura no deja conjuntos parciales',
+      equal(await rateRows(), beforeThird),
     );
     await dropFailure();
 
@@ -426,6 +700,17 @@ async function main() {
       inactive.status === 400 && inactive.body.error.code === 'VALIDATION_ERROR',
     );
     await restoreCurrencies();
+    const alternateBase = await getExchangeRates('PEN');
+    check(
+      'PEN como base devuelve exactamente tres tasas y excluye PEN',
+      alternateBase.baseCurrencyCode === 'PEN' &&
+        alternateBase.rates.length === 3 &&
+        alternateBase.rates
+          .map((row) => row.quoteCurrencyCode)
+          .sort()
+          .join() === 'ARS,COP,USD' &&
+        !alternateBase.rates.some((row) => row.quoteCurrencyCode === 'PEN'),
+    );
 
     current = 'concurrencia en un proceso';
     await expire();
@@ -449,9 +734,21 @@ async function main() {
     await expire();
     let distributedCalls = 0;
     const createWorker = () => {
-      const child = fork(fileURLToPath(import.meta.url), ['worker'], {
+      const child = fork(fileURLToPath(import.meta.url), [workerArg], {
         cwd: project,
-        env: process.env,
+        env: {
+          NODE_ENV: 'test',
+          INITIAL_USD_BALANCE: '100.00',
+          DATABASE_URL: process.env.DATABASE_URL,
+          DIRECT_URL: process.env.DIRECT_URL,
+          PORT: '3000',
+          FRONTEND_URL: 'http://localhost:5173',
+          DOTENV_CONFIG_PATH: process.env.DOTENV_CONFIG_PATH,
+          DOTENV_CONFIG_QUIET: 'true',
+          AWS_EC2_METADATA_DISABLED: 'true',
+          TZ: 'UTC',
+          [workerTokenName]: workerToken,
+        },
         execArgv: ['--import', 'tsx'],
         silent: true,
       });
@@ -497,7 +794,7 @@ async function main() {
     };
     const workers = [createWorker(), createWorker()];
     await Promise.all(workers.map((item) => item.ready));
-    workers.forEach((item) => item.child.send('go'));
+    workers.forEach((item) => item.child.send({ type: 'go', token: workerToken }));
     const distributed = await Promise.all(workers.map((item) => item.done));
     check(
       'Dos procesos independientes comparten una sola consulta al proveedor sintético',
@@ -507,7 +804,10 @@ async function main() {
       'Ambos procesos reciben exactamente el conjunto confirmado',
       equal(distributed[0], distributed[1]),
     );
-    check('La concurrencia conserva tres pares únicos', (await rateRows()).length === 3);
+    check(
+      'La concurrencia conserva tres pares USD únicos',
+      (await rateRows()).filter((row) => row.baseCurrencyCode === 'USD').length === 3,
+    );
 
     current = 'límite real de espera por bloqueo';
     const blocker = await pool.connect();
@@ -620,7 +920,23 @@ async function main() {
 }
 
 try {
-  const status = process.argv[2] === 'worker' ? await worker().then(() => 0) : await main();
+  if (process.argv[2] === workerArg) {
+    await worker();
+    process.exit(0);
+  }
+
+  const mode = parseMode(process.argv);
+
+  if (mode === '--check-only') {
+    inspectFiles();
+    console.log('Revisión estática completada sin PostgreSQL ni proveedor externo.');
+  } else if (mode === '--run-live') {
+    throw new Error('run-live está preparado, pero no está autorizado en esta intervención.');
+  } else {
+    inspectFiles();
+  }
+
+  const status = mode === '--run-local' ? await main() : 0;
   await new Promise((resolve) => process.stdout.write('', resolve));
   process.exit(status);
 } catch {

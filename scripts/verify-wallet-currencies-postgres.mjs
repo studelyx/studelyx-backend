@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const runId = randomUUID().replaceAll('-', '').slice(0, 16);
@@ -18,6 +19,19 @@ const migrations = [
   '20261221160000_auth_sessions_and_password_reset',
   '20261224200000_add_auth_rate_limit',
 ];
+
+function parseMode(argv) {
+  if (argv.length !== 3) {
+    throw new Failure('Invocación inválida: usa exactamente --check-only o --run-local.');
+  }
+
+  const mode = argv[2];
+  if (mode !== '--check-only' && mode !== '--run-local') {
+    throw new Failure('Modo desconocido o combinación inválida.');
+  }
+
+  return mode;
+}
 
 const tables = [
   'AuthRateLimit',
@@ -39,6 +53,7 @@ const tables = [
 
 let prisma;
 let Prisma;
+let auxiliaryPool;
 let initial;
 let originals;
 let checks = 0;
@@ -47,6 +62,8 @@ let result = 'NO EJECUTADA';
 let cleanup = 'NO REQUERIDA';
 let failed = false;
 let euroAttempted = false;
+let fetchGuard;
+let initialRateIds = [];
 
 const fixtures = [];
 const touched = new Set();
@@ -60,6 +77,64 @@ function check(ok, label) {
   if (!ok) throw new Failure(label);
 
   console.log(`OK ${++checks}: ${label}`);
+}
+
+function installLocalFetchGuard() {
+  let attempts = 0;
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input) => {
+    attempts++;
+    let url;
+
+    try {
+      url = new URL(String(input));
+    } catch {
+      throw new Error('Llamada externa sintética rechazada');
+    }
+
+    if (url.origin !== 'https://api.frankfurter.dev' || url.pathname !== '/v2/rates') {
+      throw new Error('Destino externo no autorizado');
+    }
+
+    const base = url.searchParams.get('base');
+    const quotes = (url.searchParams.get('quotes') ?? '').split(',').filter(Boolean);
+    const values = { ARS: '1500', COP: '4000', PEN: '3.75', USD: '1' };
+
+    if (
+      base !== 'USD' ||
+      quotes.length === 0 ||
+      quotes.some((quote) => !['ARS', 'COP', 'PEN'].includes(quote)) ||
+      new Set(quotes).size !== quotes.length
+    ) {
+      throw new Error('Consulta sintética inválida');
+    }
+
+    const date = new Date().toISOString().slice(0, 10);
+    return new Response(
+      JSON.stringify(
+        quotes.map((quote) => ({
+          base,
+          quote,
+          date,
+          rate: Number(values[quote]),
+        })),
+      ),
+      {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      },
+    );
+  };
+
+  return {
+    get attempts() {
+      return attempts;
+    },
+    restore() {
+      globalThis.fetch = originalFetch;
+    },
+  };
 }
 
 // Comprueba las migraciones locales sin conectarse a PostgreSQL.
@@ -132,12 +207,18 @@ async function verifyDatabase(hashes) {
     SELECT
       current_database() AS db,
       current_user::text AS actor,
+      session_user::text AS session_actor,
       host(inet_server_addr()) AS ip,
       inet_server_port() AS port,
       current_setting('TimeZone') AS tz,
       current_schema()::text AS schema_name,
+      current_setting('search_path') AS search_path,
       pg_is_in_recovery() AS recovery,
-      rolsuper AS admin
+      rolsuper AS admin,
+      rolcreatedb AS createdb,
+      rolcreaterole AS createrole,
+      rolreplication AS replication,
+      rolbypassrls AS bypassrls
     FROM pg_catalog.pg_roles
     WHERE rolname = current_user
   `;
@@ -149,10 +230,48 @@ async function verifyDatabase(hashes) {
       db.port === 55432 &&
       db.tz === 'UTC' &&
       db.schema_name === 'public' &&
+      db.search_path.includes('public') &&
       db.recovery === false &&
-      db.admin === false,
-    'Base local, rol sin superusuario, puerto, esquema y UTC',
+      db.admin === false &&
+      db.createdb === false &&
+      db.createrole === false &&
+      db.replication === false &&
+      db.bypassrls === false &&
+      db.actor === db.session_actor,
+    'Identidad Prisma local completa, privilegios restringidos y UTC',
   );
+
+  const {
+    rows: [aux],
+  } = await auxiliaryPool.query(`
+    SELECT
+      current_database() AS db,
+      current_user AS actor,
+      session_user::text AS session_actor,
+      host(inet_server_addr()) AS ip,
+      inet_server_port() AS port,
+      current_setting('TimeZone') AS tz,
+      current_schema() AS schema_name,
+      current_setting('search_path') AS search_path,
+      pg_is_in_recovery() AS recovery
+  `);
+
+  check(
+    aux.db === db.db &&
+      aux.actor === db.actor &&
+      aux.session_actor === db.session_actor &&
+      aux.ip === db.ip &&
+      aux.port === db.port &&
+      aux.tz === db.tz &&
+      aux.schema_name === db.schema_name &&
+      aux.search_path === db.search_path &&
+      aux.recovery === db.recovery,
+    'Prisma y conexión auxiliar llegan al mismo destino efectivo',
+  );
+
+  const identityPool = auxiliaryPool;
+  auxiliaryPool = undefined;
+  await identityPool.end();
 
   const rows = await prisma.$queryRaw`
     SELECT tablename::text AS name
@@ -225,7 +344,7 @@ async function snapshot(clean = false) {
 
 // Detecta otros clientes conectados antes de crear datos.
 async function exclusive() {
-  const others = await prisma.$queryRaw`
+  const prismaRows = await prisma.$queryRaw`
     SELECT 1 AS present
     FROM pg_catalog.pg_stat_activity
     WHERE datname = current_database()
@@ -234,7 +353,7 @@ async function exclusive() {
     LIMIT 1
   `;
 
-  check(others.length === 0, 'Sin otros clientes detectados antes de escribir');
+  check(prismaRows.length === 0, 'Sin otros clientes detectados antes de escribir');
 }
 
 // Recupera el estado original de una moneda modificada.
@@ -305,6 +424,28 @@ async function cleanUp() {
       });
     });
   }
+
+  await attempt('tasas creadas por esta ejecución', async () => {
+    const rows = await prisma.exchangeRate.findMany({
+      select: { id: true },
+    });
+    const initial = new Set(initialRateIds);
+    const ownedIds = rows.map((row) => row.id).filter((id) => !initial.has(id));
+
+    if (ownedIds.length > 0) {
+      await prisma.exchangeRate.deleteMany({
+        where: { id: { in: ownedIds } },
+      });
+    }
+
+    const remaining = await prisma.exchangeRate.findMany({
+      select: { id: true },
+    });
+
+    if (remaining.some((row) => !initial.has(row.id))) {
+      throw new Failure('Persisten tasas no pertenecientes al baseline inicial');
+    }
+  });
 
   for (const currency of originals) {
     if (touched.has(currency.code)) {
@@ -452,8 +593,12 @@ async function exercise() {
     check(data.id === account.walletId, 'Billetera propia de ' + account.letter);
 
     check(
-      data.totalUsd === null && data.totalUsdReason === 'RATES_UNAVAILABLE',
-      'Valorización pendiente de tasas',
+      account.letter === 'b'
+        ? data.totalUsd === '100.00000000' && data.totalUsdReason === null
+        : data.totalUsd === '999999999999.99999999' && data.totalUsdReason === null,
+      account.letter === 'b'
+        ? 'Valoración directa de USD'
+        : 'Cuenta A conserva el máximo USD con valoración sintética',
     );
 
     check(
@@ -480,15 +625,13 @@ async function exercise() {
 
   stage = 'Lecturas HTTP y aislamiento';
 
-  const before = await snapshot();
-
   const wa = await wallet(a);
+  const wb = await wallet(b);
+  const before = await snapshot();
 
   check(wa.find((x) => x.currencyCode === 'USD').amount === large, 'Importe máximo');
 
   check(wa.find((x) => x.currencyCode === 'COP').amount === small, 'Importe mínimo positivo');
-
-  const wb = await wallet(b);
 
   check(
     a.walletId !== b.walletId && wb.find((x) => x.currencyCode === 'USD').amount === '100.00000000',
@@ -504,6 +647,28 @@ async function exercise() {
   await catalog(codes, '?code=EUR');
 
   check((await snapshot()) === before, 'Lecturas sin cambios en las 15 tablas');
+
+  for (const [currencyCode, amount] of [
+    ['USD', '100.00000000'],
+    ['PEN', '375.00000000'],
+    ['COP', '400000.00000000'],
+    ['ARS', '150000.00000000'],
+  ]) {
+    await prisma.balance.update({
+      where: {
+        walletId_currencyCode: { walletId: b.walletId, currencyCode },
+      },
+      data: { amount },
+    });
+  }
+
+  const integratedResponse = await get(paths[0], b);
+  check(
+    integratedResponse.status === 200 &&
+      integratedResponse.body.data.totalUsd === '400.00000000' &&
+      integratedResponse.body.data.totalUsdReason === null,
+    'Integración Wallet/Exchange valora exactamente 400.00000000 USD',
+  );
 
   stage = 'Autenticación y sesiones';
 
@@ -577,9 +742,16 @@ async function exercise() {
     data: { active: false },
   });
 
-  const inactive = (await wallet(a)).find((x) => x.currencyCode === 'USD');
+  const inactiveData = await read(paths[0]);
+  const inactive = inactiveData.balances.find((x) => x.currencyCode === 'USD');
 
-  check(inactive.active === false && inactive.amount === large, 'USD inactivo conserva su saldo');
+  check(
+    inactiveData.totalUsd === null &&
+      inactiveData.totalUsdReason === 'INACTIVE_CURRENCY' &&
+      inactive?.active === false &&
+      inactive.amount === large,
+    'USD inactivo invalida la valoración y conserva su saldo',
+  );
 
   await catalog('ARS,COP,PEN', '?active=false');
 
@@ -624,12 +796,7 @@ async function exercise() {
 }
 
 async function main() {
-  const mode = process.argv[2];
-
-  check(
-    process.argv.length === 3 && ['--check-only', '--run-local'].includes(mode),
-    'Modo explícito --check-only o --run-local',
-  );
+  const mode = parseMode(process.argv);
 
   const hashes = inspectFiles();
 
@@ -641,6 +808,11 @@ async function main() {
   stage = 'Configuración local';
 
   const url = configure();
+  fetchGuard = installLocalFetchGuard();
+  check(
+    fetchGuard.attempts === 0,
+    'Sin llamadas externas antes de importar los módulos de la aplicación',
+  );
 
   const { env } = await import('../src/config/env.ts');
 
@@ -652,6 +824,13 @@ async function main() {
   ({ prisma } = await import('../src/config/database.ts'));
 
   ({ Prisma } = await import('../src/generated/prisma/client.ts'));
+  const require = createRequire(root + 'package.json');
+  const { Pool } = require('pg');
+  auxiliaryPool = new Pool({
+    connectionString: url,
+    max: 2,
+    connectionTimeoutMillis: 10000,
+  });
 
   stage = 'Inventario previo';
 
@@ -670,12 +849,22 @@ async function main() {
   initial = await snapshot(true);
 
   check(Boolean(initial), 'Base inicial sin datos ajenos');
+  const initialRates = await prisma.exchangeRate.findMany({
+    select: { id: true },
+  });
+  check(initialRates.length === 0, 'ExchangeRate vacío antes de escribir');
+  initialRateIds = initialRates.map((row) => row.id);
 
   console.log('Identificador de prueba ' + runId);
 
   result = 'FALLIDA';
 
   await exercise();
+
+  check(
+    fetchGuard.attempts >= 1,
+    'Todas las consultas al proveedor fueron interceptadas de forma sintética',
+  );
 
   result = 'APROBADA';
 }
@@ -710,6 +899,15 @@ try {
       console.error('Desconexión no confirmada');
     });
   }
+
+  if (auxiliaryPool) {
+    await auxiliaryPool.end().catch(() => {
+      failed = true;
+      console.error('Conexión auxiliar no confirmada');
+    });
+  }
+
+  if (fetchGuard) fetchGuard.restore();
 }
 
 console.log('Prueba funcional ' + result);
