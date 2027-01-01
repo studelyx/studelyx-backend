@@ -10,7 +10,7 @@ export const getWalletController: RequestHandler = async (_req, res, next) => {
       throw new AuthError(401, 'UNAUTHORIZED', 'Debes iniciar sesión para continuar.');
     }
 
-    const wallet = await getOwnWallet(identity.userId);
+    const wallet = await getOwnWallet(identity.userId, res.locals.walletStartedAt);
 
     res.status(200).json({ data: wallet });
   } catch (error) {

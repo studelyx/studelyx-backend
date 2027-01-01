@@ -8,17 +8,21 @@ import {
 import { authRouter } from './modules/auth/auth.routes.js';
 import { currenciesRouter } from './modules/currencies/currencies.routes.js';
 import { walletRouter } from './modules/wallet/wallet.routes.js';
+import { exchangeRatesRouter } from './modules/exchange-rates/exchange-rates.routes.js';
 
 export const app = express();
 
 app.disable('x-powered-by');
 
 // Incluye errores anteriores al controlador y solicitudes OPTIONS.
-app.use(['/api/auth', '/api/wallet', '/api/currencies'], (_req, res, next) => {
-  res.setHeader('Cache-Control', 'no-store');
+app.use(
+  ['/api/auth', '/api/wallet', '/api/currencies', '/api/exchange-rates'],
+  (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
 
-  next();
-});
+    next();
+  },
+);
 
 // CORS para el frontend autorizado.
 app.use((req, res, next) => {
@@ -98,6 +102,7 @@ app.get('/api/health', (_req, res) => {
 app.use('/api/auth', authRouter);
 app.use('/api/wallet', walletRouter);
 app.use('/api/currencies', currenciesRouter);
+app.use('/api/exchange-rates', exchangeRatesRouter);
 
 app.use((_req, res) => {
   res.status(404).json({
