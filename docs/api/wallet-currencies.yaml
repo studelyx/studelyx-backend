@@ -4,8 +4,8 @@ info:
   title: Studelyx Wallet & Currencies
   version: 0.2.0
   description: |
-    Consultas autenticadas de solo lectura para la billetera propia
-    y el catálogo de monedas activas soportadas por Studelyx.
+    Billetera propia con valoración informativa en USD y catálogo de monedas activas soportadas.
+    Los importes viajan como cadenas decimales para conservar la precisión.
 
 servers:
   - url: http://localhost:3000/api
@@ -22,16 +22,38 @@ paths:
       summary: Consultar la billetera propia
       description: |
         Requiere Bearer, sesión vigente, cuenta activa y correo verificado.
-        La sesión identifica al propietario. Los parámetros de la solicitud
-        no permiten seleccionar otro usuario ni otra billetera.
+        Solo la identidad autenticada determina la billetera. Se devuelven todos
+        los balances persistidos, incluso en monedas inactivas o fuera del catálogo.
+        No crea balances ausentes ni movimientos, no modifica saldos ni ejecuta cambios.
+        La valoración es informativa, sin cotización vinculante ni garantía de tasa
+        comercial en tiempo real. Puede renovar la caché compartida ExchangeRate.
 
-        Devuelve los balances persistidos, incluidos los de monedas inactivas
-        o fuera del catálogo. No crea registros ni modifica saldos.
+        Se suma USD directamente y se divide cada otro saldo positivo por su tasa
+        con base USD. La suma racional exacta se redondea una sola vez al final
+        con HALF_UP a ocho decimales. Nunca se entrega un total parcial.
 
-        Sin cotización válida, devuelve HTTP 200 con los balances disponibles,
-        totalUsd en null y totalUsdReason en RATES_UNAVAILABLE.
-        S1-04 solo contempla este estado. La valoración en USD
-        se habilitará al integrar el servicio de tasas de S1-08.
+        Primero se verifica la integridad de los saldos. La corrupción de importes
+        o un fallo interno de lectura puede producir 500. Sin billetera se devuelve
+        404. Con balances válidos se responde 200 y se aplica este orden:
+        1. NO_BALANCES si la billetera existe sin registros de balance.
+        2. UNSUPPORTED_CURRENCY si hay saldo positivo fuera del catálogo soportado.
+        3. INACTIVE_CURRENCY si una moneda con saldo positivo está inactiva.
+        4. INACTIVE_CURRENCY también si se necesita USD y está inactivo o el servicio
+           rechaza la base USD. El motivo no distingue entre USD ausente e inactivo.
+        5. RATES_UNAVAILABLE si faltan tasas utilizables, son inválidas, han vencido,
+           falla la valoración dependiente de tasas o se agota la espera.
+        6. En caso de éxito se devuelve el total completo y el motivo es null.
+
+        Con registros todos a cero el total es "0.00000000" y el motivo es null.
+        Los ceros en monedas desconocidas o inactivas no impiden valorar otros
+        saldos, salvo que se necesite USD como base y esté inactivo. Si solo USD
+        activo tiene saldo positivo, no se consultan tasas.
+
+        Wallet espera tasas hasta seis segundos, limitados por lo que reste del
+        presupuesto objetivo de quince segundos desde la entrada al router Wallet,
+        incluida la autenticación y la lectura previa. No es un límite absoluto
+        de duración HTTP. Al vencer la espera, la operación compartida puede seguir.
+        Un fallo exclusivo de valoración conserva los balances y el estado 200.
       security:
         - bearerAuth: []
       responses:
@@ -44,6 +66,110 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/WalletResponse'
+              examples:
+                soloUsd:
+                  summary: Solo USD activo
+                  value:
+                    data:
+                      id: demo-1
+                      balances:
+                        - currencyCode: USD
+                          amount: '100.00000000'
+                          decimalPlaces: 2
+                          active: true
+                      totalUsd: '100.00000000'
+                      totalUsdReason: null
+                multimoneda:
+                  summary: Tasas simuladas USD/ARS 1500.000000000000, USD/COP 4000.000000000000 y USD/PEN 3.750000000000
+                  value:
+                    data:
+                      id: demo-2
+                      balances:
+                        - currencyCode: ARS
+                          amount: '150000.00000000'
+                          decimalPlaces: 2
+                          active: true
+                        - currencyCode: COP
+                          amount: '400000.00000000'
+                          decimalPlaces: 2
+                          active: true
+                        - currencyCode: PEN
+                          amount: '375.00000000'
+                          decimalPlaces: 2
+                          active: true
+                        - currencyCode: USD
+                          amount: '100.00000000'
+                          decimalPlaces: 2
+                          active: true
+                      totalUsd: '400.00000000'
+                      totalUsdReason: null
+                sinBalances:
+                  summary: Billetera existente sin balances
+                  value:
+                    data:
+                      id: demo-3
+                      balances: []
+                      totalUsd: null
+                      totalUsdReason: NO_BALANCES
+                ceros:
+                  summary: Todos los saldos a cero
+                  value:
+                    data:
+                      id: demo-4
+                      balances:
+                        - currencyCode: ARS
+                          amount: '0.00000000'
+                          decimalPlaces: 2
+                          active: false
+                        - currencyCode: USD
+                          amount: '0.00000000'
+                          decimalPlaces: 2
+                          active: true
+                      totalUsd: '0.00000000'
+                      totalUsdReason: null
+                sinTasas:
+                  summary: Sin tasas utilizables
+                  value:
+                    data:
+                      id: demo-5
+                      balances:
+                        - currencyCode: COP
+                          amount: '400000.00000000'
+                          decimalPlaces: 2
+                          active: true
+                        - currencyCode: USD
+                          amount: '100.00000000'
+                          decimalPlaces: 2
+                          active: true
+                      totalUsd: null
+                      totalUsdReason: RATES_UNAVAILABLE
+                inactiva:
+                  summary: Saldo positivo en moneda inactiva
+                  value:
+                    data:
+                      id: demo-6
+                      balances:
+                        - currencyCode: PEN
+                          amount: '375.00000000'
+                          decimalPlaces: 2
+                          active: false
+                      totalUsd: null
+                      totalUsdReason: INACTIVE_CURRENCY
+                historica:
+                  summary: Saldo histórico fuera del catálogo soportado
+                  value:
+                    data:
+                      id: demo-7
+                      balances:
+                        - currencyCode: EUR
+                          amount: '12.00000000'
+                          decimalPlaces: 2
+                          active: true
+                      totalUsd: null
+                      totalUsdReason: UNSUPPORTED_CURRENCY
+        '400':
+          $ref: './openapi.yaml#/components/responses/BadRequest'
+          description: INVALID_JSON por cuerpo JSON mal formado.
         '401':
           $ref: './openapi.yaml#/components/responses/Unauthorized'
         '403':
@@ -61,6 +187,10 @@ paths:
                 error:
                   code: WALLET_NOT_FOUND
                   message: No se encontró una billetera para tu cuenta.
+        '413':
+          $ref: './openapi.yaml#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: './openapi.yaml#/components/responses/UnsupportedMediaType'
         '503':
           $ref: './openapi.yaml#/components/responses/AuthUnavailable'
         '500':
@@ -76,7 +206,7 @@ paths:
         Devuelve solo monedas soportadas y activas, ordenadas por código.
         Si ninguna cumple ambas condiciones, devuelve HTTP 200 con data vacío.
         Los parámetros de consulta no permiten ampliar el catálogo.
-        No modifica monedas ni consulta proveedores de tasas.
+        No modifica monedas ni saldos y no consulta proveedores de tasas.
       security:
         - bearerAuth: []
       responses:
@@ -89,10 +219,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CurrenciesResponse'
+              examples:
+                activas:
+                  summary: Catálogo de ejemplo con los datos de presentación iniciales
+                  value:
+                    data:
+                      - { code: ARS, name: Peso argentino, symbol: '$', decimalPlaces: 2 }
+                      - { code: COP, name: Peso colombiano, symbol: '$', decimalPlaces: 2 }
+                      - { code: PEN, name: Sol peruano, symbol: 'S/', decimalPlaces: 2 }
+                      - { code: USD, name: Dólar estadounidense, symbol: '$', decimalPlaces: 2 }
+                vacio:
+                  value: { data: [] }
+        '400':
+          $ref: './openapi.yaml#/components/responses/BadRequest'
+          description: INVALID_JSON por cuerpo JSON mal formado.
         '401':
           $ref: './openapi.yaml#/components/responses/Unauthorized'
         '403':
           $ref: './openapi.yaml#/components/responses/Forbidden'
+        '413':
+          $ref: './openapi.yaml#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: './openapi.yaml#/components/responses/UnsupportedMediaType'
         '503':
           $ref: './openapi.yaml#/components/responses/AuthUnavailable'
         '500':
@@ -118,9 +266,8 @@ components:
           type: string
           pattern: '^(0|[1-9][0-9]{0,11})\.[0-9]{8}$'
           description: |
-            Decimal no negativo exacto con ocho decimales fijos.
-            decimalPlaces indica la precisión de presentación de la moneda;
-            no autoriza redondear el dato transportado por la API.
+            Decimal(20,8) no negativo, hasta doce dígitos enteros y ocho decimales fijos.
+            decimalPlaces solo orienta la presentación y no cambia la precisión transportada.
           example: '100.00000000'
         decimalPlaces:
           type: integer
@@ -151,10 +298,10 @@ components:
                 $ref: '#/components/schemas/WalletBalance'
             totalUsd:
               type: [string, 'null']
-              pattern: '^(0|[1-9][0-9]*)(\.[0-9]+)?$'
+              pattern: '^(0|[1-9][0-9]*)\.[0-9]{8}$'
               description: |
                 Total equivalente en USD como texto decimal no negativo.
-                Si falta una cotización necesaria, el total es null.
+                Puede superar los doce dígitos enteros de un saldo individual.
                 No se devuelven conversiones parciales.
             totalUsdReason:
               type: [string, 'null']
@@ -164,7 +311,8 @@ components:
                 totalUsd:
                   type: 'null'
                 totalUsdReason:
-                  const: RATES_UNAVAILABLE
+                  type: string
+                  enum: [NO_BALANCES, UNSUPPORTED_CURRENCY, INACTIVE_CURRENCY, RATES_UNAVAILABLE]
             - properties:
                 totalUsd:
                   type: string
@@ -185,6 +333,7 @@ components:
         decimalPlaces:
           type: integer
           minimum: 0
+          description: Decimales de presentación, sin efecto sobre la escala de los saldos.
           example: 2
 
     CurrenciesResponse:

@@ -4,14 +4,9 @@ info:
   title: Studelyx Exchange Rates
   version: 0.1.0
   description: |
-    Servicio S1-08 implementado con pruebas automatizadas.
-    Se aprobaron 40 comprobaciones funcionales adicionales con PostgreSQL local real.
-    Incluyen conexión real con Frankfurter, persistencia, caché y rollback.
-    Los escenarios de fallos y concurrencia usan respuestas controladas del proveedor.
-    La limpieza final verificó el estado inicial de las 15 tablas.
-    La integración con frontend y la validación del despliegue siguen pendientes.
-    Tasas de referencia de Frankfurter v2 para la billetera educativa.
-    No son cotizaciones de mercado en tiempo real.
+    Tasas educativas de referencia de Frankfurter v2, sin garantía de precio
+    comercial en tiempo real. Los ejemplos son simulados y sus fechas ilustrativas.
+    Las verificaciones históricas de PostgreSQL corresponden a versiones anteriores.
 
 servers:
   - url: http://localhost:3000/api
@@ -28,39 +23,33 @@ paths:
       operationId: getExchangeRates
       x-implementation-status: implemented
       description: |
-        Requiere una sesión vigente, una cuenta activa y el correo verificado.
-        La moneda base debe estar activa. Devuelve las demás monedas activas,
-        ordenadas por código, sin incluir la propia base.
-        Rechaza parámetros desconocidos o repetidos.
+        Requiere Bearer, sesión vigente, cuenta activa y correo verificado.
+        base es obligatoria, soportada y activa. Rechaza parámetros desconocidos
+        o repetidos. Devuelve las demás monedas soportadas y activas en orden
+        alfabético de destino. Sin destinos responde 200 con rates vacío sin
+        consultar al proveedor. No acepta una URL de proveedor del cliente.
 
-        Cada tasa conserva su fecha de referencia y sus fechas de consulta
-        y vencimiento. Consultar la caché no renueva estas fechas.
-        referenceDate conserva la fecha publicada por el proveedor;
-        fetchedAt no representa la fecha de publicación de la tasa.
+        Cada conjunto comparte fetchedAt, el instante de obtención. La fecha
+        publicada referenceDate y el vencimiento expiresAt pueden variar por destino.
+        Se acepta desde el día UTC actual hasta siete días antes, inclusive.
+        La vigencia termina como máximo una hora después de fetchedAt o a las
+        00:00 UTC del octavo día posterior a referenceDate, lo que ocurra primero.
+        Solo se usa una tasa mientras el instante actual sea anterior a expiresAt.
 
-        La caché dura como máximo una hora desde fetchedAt. Solo se aceptan
-        fechas de referencia entre el día UTC actual y siete días anteriores.
-        expiresAt tampoco puede superar el momento en que esa fecha deje
-        de cumplir el límite de antigüedad. No se sirven tasas vencidas.
-
-        Si no se pueden obtener todas las tasas requeridas, responde 503
-        sin entregar un conjunto parcial. Si no hay otras monedas activas,
-        responde 200 con rates vacío, sin consultar al proveedor.
-
-        Consultar puede actualizar exclusivamente la caché ExchangeRate.
-        No crea movimientos ni modifica usuarios, billeteras o balances.
-        No admite una URL de proveedor suministrada por el cliente.
-
-        La actualización del conjunto se realiza en una transacción,
-        coordinada mediante un bloqueo por moneda base.
-        Los fallos de bloqueo o transacción responden RATES_UNAVAILABLE.
+        Leer la caché compartida con Wallet no prolonga la vigencia. Si el conjunto
+        no es válido se renueva completo en una transacción coordinada por base.
+        Las solicitudes simultáneas de la misma base pueden compartir la operación.
+        Si falla el bloqueo, la transacción o la obtención del conjunto requerido,
+        se devuelve 503 RATES_UNAVAILABLE sin tasas parciales ni vencidas.
+        Solo puede actualizar la caché ExchangeRate. No calcula totales ni persiste
+        conversiones, no crea movimientos ni modifica saldos.
       security:
         - bearerAuth: []
       parameters:
         - name: base
           in: query
           required: true
-          description: Código ISO en mayúsculas de una moneda activa.
+          description: Código ISO en mayúsculas de una moneda soportada y activa.
           schema:
             $ref: './openapi.yaml#/components/schemas/CurrencyCode'
       responses:
@@ -73,9 +62,66 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ExchangeRatesResponse'
+              examples:
+                usd:
+                  summary: Tasas simuladas con base USD
+                  value:
+                    data:
+                      baseCurrencyCode: USD
+                      provider: frankfurter
+                      rates:
+                        - quoteCurrencyCode: ARS
+                          rate: '1500.000000000000'
+                          referenceDate: '2026-12-17'
+                          fetchedAt: '2026-12-17T23:30:00.000Z'
+                          expiresAt: '2026-12-18T00:30:00.000Z'
+                        - quoteCurrencyCode: COP
+                          rate: '4000.000000000000'
+                          referenceDate: '2026-12-10'
+                          fetchedAt: '2026-12-17T23:30:00.000Z'
+                          expiresAt: '2026-12-18T00:00:00.000Z'
+                        - quoteCurrencyCode: PEN
+                          rate: '3.750000000000'
+                          referenceDate: '2026-12-17'
+                          fetchedAt: '2026-12-17T23:30:00.000Z'
+                          expiresAt: '2026-12-18T00:30:00.000Z'
+                pen:
+                  summary: Tasas simuladas con base PEN
+                  value:
+                    data:
+                      baseCurrencyCode: PEN
+                      provider: frankfurter
+                      rates:
+                        - quoteCurrencyCode: USD
+                          rate: '0.266666666667'
+                          referenceDate: '2026-12-17'
+                          fetchedAt: '2026-12-17T23:30:00.000Z'
+                          expiresAt: '2026-12-18T00:30:00.000Z'
+                sinDestinos:
+                  summary: Solo USD está activo entre las monedas soportadas
+                  value:
+                    data:
+                      baseCurrencyCode: USD
+                      provider: frankfurter
+                      rates: []
         '400':
-          description: VALIDATION_ERROR por parámetros incorrectos, o INVALID_JSON por cuerpo mal formado.
-          $ref: './openapi.yaml#/components/responses/BadRequest'
+          description: VALIDATION_ERROR por parámetros incorrectos o INVALID_JSON por JSON mal formado.
+          headers:
+            Cache-Control:
+              $ref: './openapi.yaml#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: './openapi.yaml#/components/schemas/ErrorResponse'
+              examples:
+                baseInactiva:
+                  value:
+                    error:
+                      code: VALIDATION_ERROR
+                      message: Revisa los datos enviados.
+                      details:
+                        - field: base
+                          message: Selecciona una moneda base válida y activa.
         '401':
           $ref: './openapi.yaml#/components/responses/Unauthorized'
         '403':
@@ -99,6 +145,17 @@ paths:
             application/json:
               schema:
                 $ref: './openapi.yaml#/components/schemas/ErrorResponse'
+              examples:
+                tasas:
+                  value:
+                    error:
+                      code: RATES_UNAVAILABLE
+                      message: Las tasas de cambio no están disponibles temporalmente.
+                autenticacion:
+                  value:
+                    error:
+                      code: AUTH_UNAVAILABLE
+                      message: El inicio de sesión no está disponible temporalmente.
 
 components:
   securitySchemes:
@@ -148,7 +205,7 @@ components:
         referenceDate:
           type: string
           format: date
-          description: Fecha publicada por el proveedor; puede variar entre monedas.
+          description: Fecha publicada por el proveedor. Puede variar entre monedas.
         fetchedAt:
           type: string
           format: date-time

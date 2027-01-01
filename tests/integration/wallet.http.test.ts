@@ -9,6 +9,7 @@ vi.mock('dotenv/config', () => ({}));
 
 const mocks = vi.hoisted(() => ({
   findWallet: vi.fn(),
+  rates: vi.fn(),
   findSession: vi.fn(),
 }));
 
@@ -17,6 +18,10 @@ vi.mock('../../src/config/database.js', () => ({
     wallet: { findUnique: mocks.findWallet },
     authSession: { findFirst: mocks.findSession },
   },
+}));
+
+vi.mock('../../src/modules/exchange-rates/exchange-rates.service.js', () => ({
+  getExchangeRates: mocks.rates,
 }));
 
 // Secretos sintéticos exclusivos de estas pruebas.
@@ -98,8 +103,8 @@ describe('GET /api/wallet', () => {
             active: true,
           },
         ],
-        totalUsd: null,
-        totalUsdReason: 'RATES_UNAVAILABLE',
+        totalUsd: '100.00000000',
+        totalUsdReason: null,
       },
     });
 
@@ -144,9 +149,141 @@ describe('GET /api/wallet', () => {
           },
         ],
         totalUsd: null,
-        totalUsdReason: 'RATES_UNAVAILABLE',
+        totalUsdReason: 'INACTIVE_CURRENCY',
       },
     });
+  });
+
+  it.each([
+    ['USD', '0', '0.00000000', null],
+    ['XYZ', '1', null, 'UNSUPPORTED_CURRENCY'],
+    ['PEN', '375', null, 'RATES_UNAVAILABLE'],
+  ] as const)(
+    'preserva el contrato para %s con importe %s',
+    async (currencyCode, amount, totalUsd, totalUsdReason) => {
+      const wallet = walletRow();
+      wallet.balances[0].currencyCode = currencyCode;
+      wallet.balances[0].amount = new Prisma.Decimal(amount);
+      mocks.findWallet.mockResolvedValue(wallet);
+      mocks.rates.mockRejectedValue(new Error('Detalle privado'));
+
+      const response = await request(app).get('/api/wallet').auth(token, { type: 'bearer' });
+      expect(response.status).toBe(200);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.body).toEqual({
+        data: {
+          id: 'wallet-a',
+          balances: [
+            { currencyCode, amount: amount + '.00000000', decimalPlaces: 2, active: true },
+          ],
+          totalUsd,
+          totalUsdReason,
+        },
+      });
+      expect(mocks.rates).toHaveBeenCalledTimes(currencyCode === 'PEN' ? 1 : 0);
+    },
+  );
+
+  it('entrega una billetera sin registros', async () => {
+    mocks.findWallet.mockResolvedValue({ id: 'wallet-a', balances: [] });
+    const response = await request(app).get('/api/wallet').auth(token, { type: 'bearer' });
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({
+      data: { id: 'wallet-a', balances: [], totalUsd: null, totalUsdReason: 'NO_BALANCES' },
+    });
+    expect(mocks.rates).not.toHaveBeenCalled();
+  });
+
+  it('devuelve el total multimoneda sin aceptar otro propietario', async () => {
+    const wallet = walletRow();
+    wallet.balances.unshift({
+      ...wallet.balances[0],
+      currencyCode: 'PEN',
+      amount: new Prisma.Decimal('375'),
+    });
+    mocks.findWallet.mockResolvedValue(wallet);
+    mocks.rates.mockResolvedValue({
+      baseCurrencyCode: 'USD',
+      rates: [
+        { quoteCurrencyCode: 'PEN', rate: '3.750000000000', expiresAt: '2099-01-01T00:00:00.000Z' },
+      ],
+    });
+    const response = await request(app)
+      .get('/api/wallet?userId=user-b')
+      .auth(token, { type: 'bearer' });
+    expect(response.status).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.body).toEqual({
+      data: {
+        id: 'wallet-a',
+        balances: [
+          { currencyCode: 'PEN', amount: '375.00000000', decimalPlaces: 2, active: true },
+          { currencyCode: 'USD', amount: '100.00000000', decimalPlaces: 2, active: true },
+        ],
+        totalUsd: '200.00000000',
+        totalUsdReason: null,
+      },
+    });
+    expect(mocks.findWallet).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { userId: 'user-a' } }),
+    );
+    expect(mocks.rates).toHaveBeenCalledExactlyOnceWith('USD');
+  });
+
+  it('descuenta el tiempo de autenticación del plazo de valoración', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const wallet = walletRow();
+      wallet.balances[0].currencyCode = 'PEN';
+      mocks.findWallet.mockResolvedValue(wallet);
+      mocks.findSession.mockImplementation(async () => {
+        vi.advanceTimersByTime(14000);
+        return sessionRow();
+      });
+      let finish!: () => void;
+      let started!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      mocks.rates.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+            started();
+          }),
+      );
+
+      const pending = request(app)
+        .get('/api/wallet')
+        .auth(token, { type: 'bearer' })
+        .then((response) => response);
+      await ready;
+      await vi.advanceTimersByTimeAsync(1000);
+      const response = await pending;
+      finish();
+      expect(response.status).toBe(200);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.body.data).toMatchObject({
+        totalUsd: null,
+        totalUsdReason: 'RATES_UNAVAILABLE',
+        balances: [{ currencyCode: 'PEN', amount: '100.00000000' }],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('oculta la corrupción de saldos y no inicia la valoración', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const wallet = walletRow();
+    wallet.balances[0].amount = new Prisma.Decimal('NaN');
+    mocks.findWallet.mockResolvedValue(wallet);
+    const response = await request(app).get('/api/wallet').auth(token, { type: 'bearer' });
+    expect(response.status).toBe(500);
+    expect(response.body.error.code).toBe('INTERNAL_SERVER_ERROR');
+    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.text).not.toMatch(/NaN|Importe|stack/);
+    expect(mocks.rates).not.toHaveBeenCalled();
   });
 
   it.each([undefined, 'Basic abc', 'Bearer token-invalido'])(
@@ -163,6 +300,7 @@ describe('GET /api/wallet', () => {
       expect(response.status).toBe(401);
       expect(response.headers['cache-control']).toBe('no-store');
       expect(mocks.findWallet).not.toHaveBeenCalled();
+      expect(mocks.rates).not.toHaveBeenCalled();
     },
   );
 
@@ -179,6 +317,7 @@ describe('GET /api/wallet', () => {
 
     expect(response.status).toBe(401);
     expect(mocks.findWallet).not.toHaveBeenCalled();
+    expect(mocks.rates).not.toHaveBeenCalled();
   });
 
   it('una cookie sola no autentica la consulta', async () => {
@@ -188,6 +327,7 @@ describe('GET /api/wallet', () => {
 
     expect(response.status).toBe(401);
     expect(mocks.findWallet).not.toHaveBeenCalled();
+    expect(mocks.rates).not.toHaveBeenCalled();
   });
 
   it.each(['revocada', 'vencida', 'inactiva', 'sin verificar'] as const)(
@@ -207,6 +347,7 @@ describe('GET /api/wallet', () => {
       expect(response.status).toBe(state === 'revocada' || state === 'vencida' ? 401 : 403);
 
       expect(mocks.findWallet).not.toHaveBeenCalled();
+      expect(mocks.rates).not.toHaveBeenCalled();
     },
   );
 
@@ -217,6 +358,7 @@ describe('GET /api/wallet', () => {
 
     expect(response.status).toBe(401);
     expect(mocks.findWallet).not.toHaveBeenCalled();
+    expect(mocks.rates).not.toHaveBeenCalled();
   });
 
   it('los parámetros ajenos no cambian al propietario autenticado', async () => {
@@ -280,6 +422,7 @@ describe('GET /api/wallet', () => {
 
     expect(response.status).toBe(404);
     expect(mocks.findWallet).not.toHaveBeenCalled();
+    expect(mocks.rates).not.toHaveBeenCalled();
   });
 
   it('permite el preflight del frontend sin consultar datos', async () => {
@@ -289,5 +432,6 @@ describe('GET /api/wallet', () => {
     expect(response.headers['cache-control']).toBe('no-store');
     expect(response.headers['access-control-allow-origin']).toBe(frontend);
     expect(mocks.findWallet).not.toHaveBeenCalled();
+    expect(mocks.rates).not.toHaveBeenCalled();
   });
 });

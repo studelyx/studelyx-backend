@@ -1,9 +1,17 @@
 import { prisma } from '../../config/database.js';
+import { SUPPORTED_CURRENCIES } from '../../config/supported-currencies.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { AuthError, RequestValidationError } from '../auth/auth.errors.js';
 import { createFrankfurterClient, type RateCurrencyCode } from './exchange-rates.provider.js';
 
-const currencies = ['USD', 'COP', 'PEN', 'ARS'] as const;
+// Estas claves deben mantenerse estables entre procesos y revisiones.
+const RATE_LOCK_KEYS = {
+  USD: 1,
+  COP: 2,
+  PEN: 3,
+  ARS: 4,
+} as const satisfies Record<RateCurrencyCode, number>;
+
 const providerName = 'frankfurter';
 const day = 86400000;
 
@@ -37,7 +45,8 @@ function serializeRates(rows: StoredRate[], quotes: RateCurrencyCode[], now: Dat
     if (
       !Number.isFinite(time) ||
       rows.length !== quotes.length ||
-      new Set(rows.map((row) => row.quoteCurrencyCode)).size !== rows.length
+      new Set(rows.map((row) => row.quoteCurrencyCode)).size !== rows.length ||
+      new Set(rows.map((row) => row.fetchedAt.getTime())).size > 1
     )
       return null;
 
@@ -98,7 +107,7 @@ export function createExchangeRatesService(
           await tx.$executeRaw`SET LOCAL lock_timeout = '6000ms'`;
 
           // Un bloqueo por base coordina también procesos distintos del backend.
-          const lockKey = currencies.indexOf(base) + 1;
+          const lockKey = RATE_LOCK_KEYS[base];
 
           await tx.$queryRaw`
             SELECT pg_advisory_xact_lock(1937012068, ${lockKey}::integer)::text
@@ -106,7 +115,7 @@ export function createExchangeRatesService(
 
           const active = await tx.$queryRaw<{ code: RateCurrencyCode }[]>`
             SELECT "code" FROM "Currency"
-            WHERE "active" = true AND "code" IN ('USD', 'COP', 'PEN', 'ARS')
+            WHERE "active" = true AND "code" IN (${Prisma.join(SUPPORTED_CURRENCIES)})
             ORDER BY "code" FOR SHARE
           `;
 
@@ -168,12 +177,22 @@ export function createExchangeRatesService(
 
           return { baseCurrencyCode: base, provider: providerName, rates };
         },
-        { maxWait: 10000, timeout: 15000 },
+        { maxWait: 2000, timeout: 13000 },
       );
 
       // La confirmación de la transacción tampoco amplía la vigencia.
-      if (result.rates.some((rate) => Date.parse(rate.expiresAt) <= now().getTime()))
-        throw unavailable();
+      if (result.rates.length > 0) {
+        const completedAt = now().getTime();
+
+        if (
+          !Number.isFinite(completedAt) ||
+          result.rates.some((rate) => {
+            const expiresAt = Date.parse(rate.expiresAt);
+            return !Number.isFinite(expiresAt) || expiresAt <= completedAt;
+          })
+        )
+          throw unavailable();
+      }
 
       return result;
     } catch (error) {
@@ -185,7 +204,7 @@ export function createExchangeRatesService(
   const inFlight = new Map<RateCurrencyCode, ReturnType<typeof load>>();
 
   function getExchangeRates(base: RateCurrencyCode) {
-    if (!currencies.includes(base)) return Promise.reject(invalidBase());
+    if (!SUPPORTED_CURRENCIES.includes(base)) return Promise.reject(invalidBase());
 
     const existing = inFlight.get(base);
     if (existing) return existing;

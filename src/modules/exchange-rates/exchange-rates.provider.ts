@@ -1,9 +1,14 @@
 import { z } from 'zod';
+import {
+  SUPPORTED_CURRENCIES,
+  type SupportedCurrencyCode,
+} from '../../config/supported-currencies.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { AuthError } from '../auth/auth.errors.js';
 
-const currencies = ['USD', 'COP', 'PEN', 'ARS'] as const;
-export type RateCurrencyCode = (typeof currencies)[number];
+const MAX_RATE_QUOTES = SUPPORTED_CURRENCIES.length - 1;
+
+export type RateCurrencyCode = SupportedCurrencyCode;
 
 export type ProviderRate = {
   quoteCurrencyCode: RateCurrencyCode;
@@ -16,8 +21,8 @@ export type ProviderRate = {
 const responseSchema = z
   .array(
     z.object({
-      base: z.enum(currencies),
-      quote: z.enum(currencies),
+      base: z.enum(SUPPORTED_CURRENCIES),
+      quote: z.enum(SUPPORTED_CURRENCIES),
       date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       rate: z
         .string()
@@ -25,7 +30,7 @@ const responseSchema = z
         .regex(/^(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/),
     }),
   )
-  .max(3);
+  .max(MAX_RATE_QUOTES);
 
 function unavailable(): AuthError {
   return new AuthError(
@@ -46,7 +51,8 @@ function parseResponse(text: string): unknown {
 
 async function readResponse(response: Response): Promise<string> {
   const contentType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
-  if (!response.ok || contentType !== 'application/json' || !response.body) throw unavailable();
+  if (response.status !== 200 || contentType !== 'application/json' || !response.body)
+    throw unavailable();
 
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -85,10 +91,10 @@ export function createFrankfurterClient(
 
       try {
         if (
-          !currencies.includes(base) ||
-          quotes.length > 3 ||
+          !SUPPORTED_CURRENCIES.includes(base) ||
+          quotes.length > MAX_RATE_QUOTES ||
           new Set(quotes).size !== quotes.length ||
-          quotes.some((quote) => !currencies.includes(quote) || quote === base)
+          quotes.some((quote) => !SUPPORTED_CURRENCIES.includes(quote) || quote === base)
         )
           throw unavailable();
 
